@@ -10,6 +10,9 @@ import {
   ChevronLeft,
   ChevronUp,
   Clock,
+  Eye,
+  EyeOff,
+  Lock,
   UserRound,
   Mail,
   Phone,
@@ -30,6 +33,7 @@ import {
 import { useMasterDataContext } from '@/context/MasterDataContext';
 import { useAuth } from '@/context/AuthContext';
 import { formatToOptions } from '@/utils/utils';
+import { parseDateKey, toDateKey } from '@/utils/date';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import AddEmployeeIllustration from '@/components/illustrations/AddEmployeeIllustration';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -41,6 +45,7 @@ interface FormData {
   full_name: string;
   phone_number: string;
   email: string;
+  password: string;
   gender: string;
   dob: string;
   department_id: string;
@@ -48,6 +53,10 @@ interface FormData {
   joining_date: string;
   shift_id: string;
 }
+
+// The backend hashes this with bcrypt, which only uses the first 72 bytes.
+const PASSWORD_MIN_LENGTH = 6;
+const PASSWORD_MAX_LENGTH = 64;
 
 interface ValidationErrors {
   [key: string]: string;
@@ -74,6 +83,7 @@ export default function AddEmployeeScreen() {
     full_name: '',
     phone_number: '',
     email: '',
+    password: '',
     gender: '',
     dob: '',
     department_id: '',
@@ -82,6 +92,7 @@ export default function AddEmployeeScreen() {
     shift_id: '',
   });
 
+  const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [showDepartmentDropdown, setShowDepartmentDropdown] = useState(false);
   const [showDesignationDropdown, setShowDesignationDropdown] = useState(false);
@@ -124,6 +135,12 @@ export default function AddEmployeeScreen() {
       newErrors.email = 'Please enter a valid email address';
     }
 
+    if (!formData.password) {
+      newErrors.password = 'Password is required';
+    } else if (formData.password.length < PASSWORD_MIN_LENGTH) {
+      newErrors.password = `Password must be at least ${PASSWORD_MIN_LENGTH} characters`;
+    }
+
     if (!formData.gender) {
       newErrors.gender = 'Gender is required';
     }
@@ -131,7 +148,7 @@ export default function AddEmployeeScreen() {
     if (!formData.dob) {
       newErrors.dob = 'Date of birth is required';
     } else {
-      const birthDate = new Date(formData.dob);
+      const birthDate = parseDateKey(formData.dob);
       const today = new Date();
       const age = today.getFullYear() - birthDate.getFullYear();
       if (age < 18 || age > 65) {
@@ -142,7 +159,7 @@ export default function AddEmployeeScreen() {
     if (!formData.joining_date) {
       newErrors.joining_date = 'Joining date is required';
     } else {
-      const joiningDate = new Date(formData.joining_date);
+      const joiningDate = parseDateKey(formData.joining_date);
       const today = new Date();
       if (joiningDate > today) {
         newErrors.joining_date = 'Joining date cannot be in the future';
@@ -175,7 +192,8 @@ export default function AddEmployeeScreen() {
       showSuccessToast('Success', 'Employee added successfully!');
       router.back();
     } catch (error) {
-      console.error('Error saving employee:', error);
+      // Log only the message: the full axios error carries the request body, which includes the password.
+      console.error('Error saving employee:', error instanceof Error ? error.message : 'unknown error');
       showErrorToast('Error', 'Failed to add employee. Please try again later.');
       return;
     }
@@ -184,16 +202,15 @@ export default function AddEmployeeScreen() {
   const handleDateChange = (event: any, selectedDate?: Date) => {
     setShowDatePicker(false);
     if (selectedDate) {
-      const formattedDate = selectedDate.toISOString().split('T')[0];
-      handleInputChange('dob', formattedDate);
+      // Local calendar day: toISOString() would convert to UTC and can save the previous day.
+      handleInputChange('dob', toDateKey(selectedDate));
     }
   };
 
   const handleJoiningDateChange = (event: any, selectedDate?: Date) => {
     setShowJoiningDatePicker(false);
     if (selectedDate) {
-      const formattedDate = selectedDate.toISOString().split('T')[0];
-      handleInputChange('joining_date', formattedDate);
+      handleInputChange('joining_date', toDateKey(selectedDate));
     }
   };
 
@@ -218,6 +235,47 @@ export default function AddEmployeeScreen() {
         />
       </View>
       {errors[field] && <Text style={styles.errorText}>{errors[field]}</Text>}
+    </View>
+  );
+
+  const renderPasswordInput = () => (
+    <View style={styles.inputContainer}>
+      <View style={[styles.inputWrapper, { backgroundColor: colors.card, borderColor: colors.border }, errors.password && styles.inputError]}>
+        <View style={styles.inputIconContainer}>
+          <Lock size={18} color={colors.primary} />
+        </View>
+        <TextInput
+          style={[styles.input, { color: colors.textPrimary }]}
+          placeholder="Password"
+          placeholderTextColor={colors.textMuted}
+          value={formData.password}
+          onChangeText={(value) => handleInputChange('password', value)}
+          secureTextEntry={!showPassword}
+          autoCapitalize="none"
+          autoCorrect={false}
+          // An admin is choosing someone else's password: don't let the OS suggest or save it to the admin's keychain.
+          autoComplete="off"
+          textContentType="none"
+          importantForAutofill="no"
+          maxLength={PASSWORD_MAX_LENGTH}
+        />
+        <TouchableOpacity
+          onPress={() => setShowPassword(prev => !prev)}
+          activeOpacity={0.7}
+          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          accessibilityRole="button"
+          accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+        >
+          {showPassword ? <EyeOff size={18} color={colors.textMuted} /> : <Eye size={18} color={colors.textMuted} />}
+        </TouchableOpacity>
+      </View>
+      {errors.password ? (
+        <Text style={styles.errorText}>{errors.password}</Text>
+      ) : (
+        <Text style={[styles.helperText, { color: colors.textMuted }]}>
+          The employee signs in with their mobile number and this password (minimum {PASSWORD_MIN_LENGTH} characters).
+        </Text>
+      )}
     </View>
   );
 
@@ -313,7 +371,7 @@ export default function AddEmployeeScreen() {
   );
 
   const formatDate = (dateString: string): string => {
-    const date = new Date(dateString);
+    const date = parseDateKey(dateString);
     return date.toLocaleDateString('en-US', {
       year: 'numeric',
       month: 'long',
@@ -384,7 +442,8 @@ export default function AddEmployeeScreen() {
             {renderInput('full_name', 'Full Name', <UserRound size={18} color={colors.primary} />)}
             {renderInput('phone_number', 'Mobile Number', <Phone size={18} color={colors.primary} />, 'phone-pad', 10)}
             {renderInput('email', 'Email Address', <Mail size={18} color={colors.primary} />, 'email-address')}
-            
+            {renderPasswordInput()}
+
             {renderDropdown(
               'gender',
               'Gender',
@@ -399,7 +458,7 @@ export default function AddEmployeeScreen() {
             )}
             
             {renderDatePicker('dob', 'Date of Birth', () => {
-              setDatePickerDate(formData.dob ? new Date(formData.dob) : new Date(2000, 0, 1));
+              setDatePickerDate(formData.dob ? parseDateKey(formData.dob) : new Date(2000, 0, 1));
               setShowDatePicker(true);
             })}
 
@@ -432,7 +491,7 @@ export default function AddEmployeeScreen() {
             )}
 
             {renderDatePicker('joining_date', 'Joining Date', () => {
-              setDatePickerDate(formData.joining_date ? new Date(formData.joining_date) : new Date());
+              setDatePickerDate(formData.joining_date ? parseDateKey(formData.joining_date) : new Date());
               setShowJoiningDatePicker(true);
             })}
 
@@ -641,6 +700,12 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#EF4444',
     fontWeight: '600',
+    marginTop: 4,
+    marginLeft: 4,
+  },
+  helperText: {
+    fontSize: 11,
+    fontWeight: '500',
     marginTop: 4,
     marginLeft: 4,
   },

@@ -1,27 +1,26 @@
-import { Controller, Get, Query, Param } from '@nestjs/common';
+import { Controller, Get } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { AuthUser } from '../auth/auth-user';
+import { CurrentUser } from '../auth/decorators';
 import { SalaryCountdownService } from '../services/salary-countdown.service';
-import { SalaryCountdownQueryDto } from '../dto/salary-countdown-query.dto';
-import { ApiTags, ApiResponse, ApiOperation, ApiQuery } from '@nestjs/swagger';
 
 @ApiTags('Salary Countdown')
+@ApiBearerAuth('access-token')
 @Controller('salary-countdown')
 export class SalaryCountdownController {
   constructor(private readonly svc: SalaryCountdownService) { }
 
   @Get()
-  @ApiOperation({ summary: 'Get days remaining until next salary date' })
-  @ApiQuery({ name: 'salaryDay', required: false, description: 'Day of month salary is paid (1-31). Defaults to 1.' })
-  @ApiQuery({ name: 'timezone', required: false, description: 'Optional timezone (not yet applied).' })
-  @ApiResponse({ status: 200, description: 'Days remaining returned.' })
-  get(@Query() query: SalaryCountdownQueryDto) {
-    const salaryDay = query.salaryDay ?? 1;
-    return this.svc.getCountdown(salaryDay);
+  @ApiOperation({ summary: 'Days until your company\'s next salary day (set in the company settings)' })
+  @ApiResponse({ status: 200, description: '{ salaryDay, nextSalaryDate: "YYYY-MM-DD", daysRemaining }' })
+  get(@CurrentUser() user: AuthUser) {
+    return this.svc.getCountdown(user.companyId);
   }
 
+  /** Kept so older app versions keep working. The day in the path is ignored: the company's own salary day is used. */
   @Get(':day')
-  @ApiOperation({ summary: 'Get days remaining until next salary date with day in path' })
-  @ApiResponse({ status: 200, description: 'Days remaining returned.' })
-  getWithParam(@Param('day') day: string) {
-    return this.svc.getCountdown(+day);
+  @ApiOperation({ summary: 'Deprecated: same as GET /salary-countdown (the day in the path is ignored)', deprecated: true })
+  getWithParam(@CurrentUser() user: AuthUser) {
+    return this.svc.getCountdown(user.companyId);
   }
 }

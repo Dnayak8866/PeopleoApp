@@ -39,7 +39,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import AddEmployeeIllustration from '@/components/illustrations/AddEmployeeIllustration';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
+import { Skeleton, SkeletonGroup } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 import { useTheme } from '@/context/ThemeContext';
+import { parseDateKey, toDateKey } from '@/utils/date';
 
 const { width } = Dimensions.get('window');
 
@@ -104,6 +107,9 @@ export default function EditProfileScreen() {
   });
 
   const [errors, setErrors] = useState<ValidationErrors>({});
+  // The form must not be editable until the saved record has loaded: saving an empty form would overwrite it.
+  const [isLoadingEmployee, setIsLoadingEmployee] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [showDepartmentDropdown, setShowDepartmentDropdown] = useState(false);
   const [showDesignationDropdown, setShowDesignationDropdown] = useState(false);
   const [showGenderDropdown, setShowGenderDropdown] = useState(false);
@@ -124,6 +130,8 @@ export default function EditProfileScreen() {
 
   const fetchEmployeeDetails = async (empId: string) => {
     try {
+      setIsLoadingEmployee(true);
+      setLoadError(false);
       const data = await getEmployeeDetailsById(empId);
       setFormData({
         profileImage: data.avatar || '',
@@ -146,12 +154,14 @@ export default function EditProfileScreen() {
       });
 
       if (data.dob) {
-        setDatePickerDate(new Date(data.dob));
+        setDatePickerDate(parseDateKey(data.dob));
       }
 
     } catch (error) {
-      console.error('Error fetching employee details:', error);
-      showErrorToast('Error', 'Failed to fetch employee details');
+      console.error('Error fetching employee details:', error instanceof Error ? error.message : 'unknown error');
+      setLoadError(true);
+    } finally {
+      setIsLoadingEmployee(false);
     }
   };
 
@@ -242,8 +252,8 @@ export default function EditProfileScreen() {
   const handleDateChange = (event: any, selectedDate?: Date) => {
     setShowDatePicker(false);
     if (selectedDate) {
-      const formattedDate = selectedDate.toISOString().split('T')[0];
-      handleInputChange('dob', formattedDate);
+      // Local calendar day: toISOString() would convert to UTC and can save the previous day.
+      handleInputChange('dob', toDateKey(selectedDate));
     }
   };
 
@@ -369,7 +379,7 @@ export default function EditProfileScreen() {
   };
 
   const formatDate = (dateString: string): string => {
-    const date = new Date(dateString);
+    const date = parseDateKey(dateString);
     return date.toLocaleDateString('en-US', {
       year: 'numeric',
       month: 'long',
@@ -397,6 +407,22 @@ export default function EditProfileScreen() {
           </View>
         </View>
 
+        {isLoadingEmployee ? (
+          <SkeletonGroup label="Loading employee details" style={{ paddingHorizontal: 20 }}>
+            <View style={{ alignItems: 'center', marginBottom: 20 }}>
+              <Skeleton width={96} height={96} radius={32} />
+            </View>
+            {Array.from({ length: 6 }).map((_, i) => (
+              <Skeleton key={i} width="100%" height={48} radius={12} style={{ marginBottom: 14 }} />
+            ))}
+          </SkeletonGroup>
+        ) : loadError ? (
+          <ErrorState
+            onRetry={() => id && fetchEmployeeDetails(id as string)}
+            title="Could not load this employee"
+            message="The form stays locked until the saved details load, so nothing is overwritten by mistake."
+          />
+        ) : (
         <ScrollView
           style={styles.container}
           showsVerticalScrollIndicator={false}
@@ -455,7 +481,7 @@ export default function EditProfileScreen() {
             )}
             
             {renderDatePicker('Date of Birth', 'dob', () => {
-              setDatePickerDate(formData.dob ? new Date(formData.dob) : new Date(2000, 0, 1));
+              setDatePickerDate(formData.dob ? parseDateKey(formData.dob) : new Date(2000, 0, 1));
               setShowDatePicker(true);
             })}
 
@@ -556,6 +582,7 @@ export default function EditProfileScreen() {
             </TouchableOpacity>
           </View>
         </ScrollView>
+        )}
 
         {showDatePicker && (
           <DateTimePicker

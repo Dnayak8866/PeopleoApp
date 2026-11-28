@@ -1,123 +1,190 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, IsNull } from 'typeorm';
+import { IsNull, MoreThan, Repository } from 'typeorm';
 import { Attendance } from '../entities/attendance.entity';
 import { User } from '../entities/user.entity';
-import { AttendanceDto } from '../dto/attendance.dto';
+import { Company } from '../entities/company.entity';
+import { ShiftTiming } from '../entities/shift-timing.entity';
+import { LeaveApplication } from '../entities/leave-application.entity';
 import { PunchInDto } from '../dto/punch-in.dto';
 import { PunchOutDto } from '../dto/punch-out.dto';
-import { Multer } from 'multer';
-import { Holiday } from '../entities/holiday.entity';
-import { LeaveApplication } from '../entities/leave-application.entity';
+import { CompanyService } from './company.service';
+import {
+  CompanyCalendar,
+  DateKey,
+  LocationCheck,
+  checkLocation,
+  dateKeyInTz,
+  eachDay,
+  isDateKey,
+  isLate,
+  maxKey,
+  minKey,
+  monthRange,
+  toKey,
+} from '../calendar/company-calendar';
+
+/**
+ * An open session (punched in, not out) older than this is treated as a forgotten punch-out: it still counts as a
+ * present day, but it no longer blocks the next punch-in. Long enough for any shift, including nights.
+ */
+export const MAX_OPEN_SESSION_HOURS = 16;
+
+const officeOf = (c: Company) => ({
+  latitude: c.officeLatitude,
+  longitude: c.officeLongitude,
+  radiusMeters: c.officeRadiusMeters,
+  mode: c.geofenceMode,
+});
+
+const hhmm = (t: unknown): string | null => (t == null ? null : String(t).slice(0, 8));
+
+/** One person's attendance on one day, folded from all their sessions. */
+interface DayFold {
+  employeeId: number;
+  firstIn: Date | null;
+  lastOut: Date | null;
+  open: boolean;
+  minutes: number;
+  late: boolean;
+}
 
 @Injectable()
 export class AttendanceService {
   constructor(
     @InjectRepository(Attendance)
     private attendanceRepository: Repository<Attendance>,
-    @InjectRepository(Holiday)
-    private holidayRepository: Repository<Holiday>,
     @InjectRepository(User)
     private userRepository: Repository<User>,
+    @InjectRepository(ShiftTiming)
+    private shiftRepository: Repository<ShiftTiming>,
+    private companies: CompanyService,
   ) { }
 
-  async create(
-    dto: AttendanceDto,
-  ): Promise<Attendance> {
-    const exists = await this.attendanceRepository.findOne({
-      where: {
-        employee: { id: dto.employee_id },
-        attendance_date: dto.attendance_date,
-      },
-    });
-    if (exists) throw new ConflictException('Duplicate Punch, Attendance already marked for today');
+  // ---------------------------------------------------------------------------------------------------------------
+  // Punching
+  // ---------------------------------------------------------------------------------------------------------------
 
-    const attendance = this.attendanceRepository.create(dto);
-    return this.attendanceRepository.save(attendance);
+  private openSessionCutoff(now: Date): Date {
+    return new Date(now.getTime() - MAX_OPEN_SESSION_HOURS * 3_600_000);
   }
 
-  async punchIn(dto: PunchInDto): Promise<Attendance> {
-    // Check if there's an incomplete session (punch-in without punch-out)
-    const incompleteSession = await this.attendanceRepository.findOne({
-      where: {
-        employeeId: dto.employee_id,
-        attendance_date: dto.attendance_date,
-        punch_out: IsNull(),
-      },
+  private async activeEmployee(employeeId: number): Promise<User> {
+    const user = await this.userRepository.findOne({ where: { id: employeeId, isActive: true, isDeleted: false } });
+    if (!user) throw new NotFoundException('Employee not found');
+    return user;
+  }
+
+  /** Where would a punch from these coordinates count? Used by the app to show the real "in range" state. */
+  async checkLocationFor(companyId: number, latitude?: number, longitude?: number, isMock = false): Promise<LocationCheck> {
+    const company = await this.companies.findOne(companyId);
+    return checkLocation(officeOf(company), latitude, longitude, isMock);
+  }
+
+  /**
+   * The attendance day, the late rule and the office check all come from the server and the company's settings.
+   * Nothing about "when" or "where" is trusted from the client except the raw coordinates.
+   *
+   * Policy `block` applies to punching IN only (refusing a punch-out would trap people who already left).
+   */
+  async punchIn(dto: PunchInDto, now: Date = new Date()): Promise<Attendance> {
+    const user = await this.activeEmployee(dto.employee_id);
+    const company = await this.companies.findOne(user.companyId);
+    const attendanceDate = dateKeyInTz(now, company.timezone);
+    const loc = checkLocation(officeOf(company), dto.punch_in_latitude, dto.punch_in_longitude, dto.is_mock_location === true);
+
+    if (loc.configured && company.geofenceMode === 'block' && !loc.withinRange) {
+      throw new ForbiddenException(this.outOfRangeMessage(loc));
+    }
+
+    return this.attendanceRepository.manager.transaction(async (m) => {
+      // Serialise this employee's punches so a double tap or a retry cannot create two open sessions.
+      await m.query('SELECT pg_advisory_xact_lock($1)', [user.id]);
+      const repo = m.getRepository(Attendance);
+
+      const open = await repo.findOne({
+        where: { employeeId: user.id, punch_out: IsNull(), punch_in: MoreThan(this.openSessionCutoff(now)) },
+        order: { attendance_id: 'DESC' },
+      });
+      if (open) throw new ConflictException('Previous session not completed. Please punch out first.');
+
+      const last = await repo.findOne({
+        where: { employeeId: user.id, attendance_date: attendanceDate as any },
+        order: { session_number: 'DESC' },
+      });
+
+      const attendance = repo.create();
+      attendance.employeeId = user.id;
+      attendance.shiftId = dto.shift_id ?? user.shiftId ?? null;
+      attendance.attendance_date = attendanceDate as any;
+      attendance.session_number = (last?.session_number || 0) + 1;
+      attendance.punch_in = now;
+      attendance.punch_in_latitude = dto.punch_in_latitude as number;
+      attendance.punch_in_longitude = dto.punch_in_longitude as number;
+      attendance.is_punch_in_from_office = loc.configured ? loc.withinRange : null;
+      attendance.punch_in_distance_meters = loc.distanceMeters;
+      attendance.is_punch_out_from_office = null;
+      attendance.punch_out_distance_meters = null;
+      attendance.status = 'Present';
+      return repo.save(attendance);
+    });
+  }
+
+  async punchOut(dto: PunchOutDto, now: Date = new Date()): Promise<Attendance> {
+    const user = await this.activeEmployee(dto.employee_id);
+    const company = await this.companies.findOne(user.companyId);
+    const loc = checkLocation(officeOf(company), dto.punch_out_latitude, dto.punch_out_longitude, dto.is_mock_location === true);
+
+    return this.attendanceRepository.manager.transaction(async (m) => {
+      await m.query('SELECT pg_advisory_xact_lock($1)', [user.id]);
+      const repo = m.getRepository(Attendance);
+
+      // The open session is found by *state*, not by a client-supplied date, so a night shift (22:00 -> 06:00) works.
+      const session = await repo.findOne({
+        where: { employeeId: user.id, punch_out: IsNull(), punch_in: MoreThan(this.openSessionCutoff(now)) },
+        order: { attendance_id: 'DESC' },
+      });
+      if (!session) throw new NotFoundException('No active punch-in session found. Please punch in first.');
+
+      session.punch_out = now;
+      session.punch_out_latitude = dto.punch_out_latitude as number;
+      session.punch_out_longitude = dto.punch_out_longitude as number;
+      session.is_punch_out_from_office = loc.configured ? loc.withinRange : null;
+      session.punch_out_distance_meters = loc.distanceMeters;
+
+      const diffMs = Math.max(0, now.getTime() - new Date(session.punch_in).getTime());
+      const hours = Math.floor(diffMs / 3_600_000);
+      const minutes = Math.floor((diffMs % 3_600_000) / 60_000);
+      session.working_hours = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:00`;
+
+      return repo.save(session);
+    });
+  }
+
+  private outOfRangeMessage(loc: LocationCheck): string {
+    switch (loc.reason) {
+      case 'no_location': return 'Your location is required to punch in. Turn on location services and try again.';
+      case 'mock_location': return 'A mock (fake) location was detected. Turn it off to punch in.';
+      default: return `You are ${loc.distanceMeters} m from the office; punching in is allowed within ${loc.radiusMeters} m.`;
+    }
+  }
+
+  async getTodaySessionStatus(employeeId: number, now: Date = new Date()): Promise<{
+    hasActivePunch: boolean;
+    sessionNumber: number;
+    punchIn: Date | null;
+  }> {
+    const active = await this.attendanceRepository.findOne({
+      where: { employeeId, punch_out: IsNull(), punch_in: MoreThan(this.openSessionCutoff(now)) },
       order: { attendance_id: 'DESC' },
     });
-
-    if (incompleteSession) {
-      throw new ConflictException('Previous session not completed. Please punch out first.');
-    }
-
-    // Get the next session number
-    const lastSession = await this.attendanceRepository.findOne({
-      where: {
-        employeeId: dto.employee_id,
-        attendance_date: dto.attendance_date,
-      },
-      order: { session_number: 'DESC' },
-    });
-
-    const nextSessionNumber = (lastSession?.session_number || 0) + 1;
-
-    // Create new punch-in session
-    const attendance = this.attendanceRepository.create();
-    const user = await this.userRepository.findOne({ where: { id: dto.employee_id } });
-    attendance.employeeId = dto.employee_id;
-    attendance.shiftId = dto.shift_id ?? user?.shiftId ?? null;
-    attendance.attendance_date = dto.attendance_date;
-    attendance.session_number = nextSessionNumber;
-    attendance.punch_in = new Date();
-    if (dto.punch_in_latitude !== undefined) {
-      attendance.punch_in_latitude = dto.punch_in_latitude;
-    }
-    if (dto.punch_in_longitude !== undefined) {
-      attendance.punch_in_longitude = dto.punch_in_longitude;
-    }
-    attendance.is_punch_in_from_office = dto.is_punch_in_from_office ?? true;
-    attendance.is_punch_out_from_office = true;
-    attendance.status = 'Present';
-
-    return this.attendanceRepository.save(attendance);
+    if (active) return { hasActivePunch: true, sessionNumber: active.session_number, punchIn: active.punch_in };
+    return { hasActivePunch: false, sessionNumber: 0, punchIn: null };
   }
 
-  async punchOut(dto: PunchOutDto): Promise<Attendance> {
-    // Find the incomplete session (punch-in without punch-out)
-    const session = await this.attendanceRepository.findOne({
-      where: {
-        employeeId: dto.employee_id,
-        attendance_date: dto.attendance_date,
-        punch_out: IsNull(),
-      },
-      order: { attendance_id: 'DESC' },
-    });
-
-    if (!session) {
-      throw new NotFoundException('No active punch-in session found. Please punch in first.');
-    }
-
-    // Update punch-out details
-    session.punch_out = new Date();
-    if (dto.punch_out_latitude !== undefined) {
-      session.punch_out_latitude = dto.punch_out_latitude;
-    }
-    if (dto.punch_out_longitude !== undefined) {
-      session.punch_out_longitude = dto.punch_out_longitude;
-    }
-    session.is_punch_out_from_office = dto.is_punch_out_from_office ?? true;
-
-    // Calculate working hours
-    if (session.punch_in && session.punch_out) {
-      const diffMs = session.punch_out.getTime() - session.punch_in.getTime();
-      const hours = Math.floor(diffMs / (1000 * 60 * 60));
-      const minutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
-      session.working_hours = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:00`;
-    }
-
-    return this.attendanceRepository.save(session);
-  }
+  // ---------------------------------------------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------------------------------------------
 
   private parseWorkingHoursToMinutes(workingHours: any): number {
     if (!workingHours) return 0;
@@ -150,223 +217,150 @@ export class AttendanceService {
     return 0;
   }
 
-  async getTodaySessionStatus(employeeId: number, dateStr?: string): Promise<{
-    hasActivePunch: boolean;
-    sessionNumber: number;
-    punchIn: Date | null;
-  }> {
-    let todayStr: string;
-    if (dateStr) {
-      todayStr = dateStr;
-    } else {
-      const now = new Date();
-      const y = now.getFullYear();
-      const m = String(now.getMonth() + 1).padStart(2, '0');
-      const d = String(now.getDate()).padStart(2, '0');
-      todayStr = `${y}-${m}-${d}`;
+  private assertDateKey(value: string, name = 'date'): DateKey {
+    if (!isDateKey(value)) throw new BadRequestException(`${name} must be a valid date in YYYY-MM-DD format`);
+    return value;
+  }
+
+  private formatTime(ts: Date | null, tz: string): string | null {
+    if (!ts) return null;
+    return new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: tz });
+  }
+
+  private async shiftStarts(companyId: number): Promise<Map<number, string>> {
+    const shifts = await this.shiftRepository.find({ where: { company_id: companyId } });
+    return new Map(shifts.map((s) => [s.shift_id, String(s.from_time)]));
+  }
+
+  /** Employee id -> 1 (full day) or 0.5 (half day) for approved leave that covers `date`. */
+  private async approvedLeaveOn(date: DateKey, employeeIds: number[]): Promise<Map<number, number>> {
+    const map = new Map<number, number>();
+    if (employeeIds.length === 0) return map;
+    const rows: Array<{ employee_id: number; duration: string }> = await this.attendanceRepository.manager
+      .getRepository(LeaveApplication)
+      .createQueryBuilder('l')
+      .select(['l.employee_id AS employee_id', 'l.duration AS duration'])
+      .where('l.status = :status', { status: 'Approved' })
+      .andWhere('l.from_date <= :date AND l.to_date >= :date', { date })
+      .andWhere('l.employee_id IN (:...ids)', { ids: employeeIds })
+      .getRawMany();
+    for (const r of rows) {
+      const frac = r.duration === 'Half Day' ? 0.5 : 1;
+      map.set(r.employee_id, Math.max(map.get(r.employee_id) ?? 0, frac));
     }
-
-    const activeSession = await this.attendanceRepository.findOne({
-      where: {
-        employeeId: employeeId,
-        attendance_date: todayStr as any,
-        punch_out: IsNull(),
-      },
-      order: { attendance_id: 'DESC' },
-    });
-
-    if (activeSession) {
-      return {
-        hasActivePunch: true,
-        sessionNumber: activeSession.session_number,
-        punchIn: activeSession.punch_in,
-      };
-    }
-
-    return {
-      hasActivePunch: false,
-      sessionNumber: 0,
-      punchIn: null,
-    };
+    return map;
   }
 
   /**
-   * Returns a daily attendance summary (present, absent, on-leave, late check-ins, avg working hours)
-   * for all employees of a given company on a specific date.
+   * Everything the daily views need, computed once: who counts (active, already joined), how each person's sessions
+   * fold into one day, who is on leave, and what kind of day it is for this company.
+   */
+  private async loadDay(date: DateKey, companyId: number) {
+    const { company, calendar } = await this.companies.calendar(companyId, date, date);
+    const all = await this.userRepository.find({ where: { companyId, isActive: true, isDeleted: false }, order: { id: 'ASC' } });
+    const employees = all.filter((e) => !e.joiningDate || toKey(e.joiningDate as any) <= date);
+    const ids = employees.map((e) => e.id);
+    const folds = new Map<number, DayFold>();
+    if (ids.length > 0) {
+      const starts = await this.shiftStarts(companyId);
+      const rows = await this.attendanceRepository
+        .createQueryBuilder('a')
+        .where('a.attendance_date = :date', { date })
+        .andWhere('a.employee_id IN (:...ids)', { ids })
+        .orderBy('a.punch_in', 'ASC')
+        .addOrderBy('a.session_number', 'ASC')
+        .getMany();
+      for (const r of rows) {
+        if (!r.punch_in) continue;
+        let f = folds.get(r.employeeId);
+        if (!f) {
+          const start = r.shiftId != null ? starts.get(r.shiftId) : null;
+          f = {
+            employeeId: r.employeeId,
+            firstIn: r.punch_in,
+            lastOut: null,
+            open: false,
+            minutes: 0,
+            late: isLate(r.punch_in, company.timezone, start, String(company.workStartTime), company.lateGraceMinutes),
+          };
+          folds.set(r.employeeId, f);
+        }
+        if (r.punch_out) f.lastOut = f.lastOut && f.lastOut > r.punch_out ? f.lastOut : r.punch_out;
+        else f.open = true;
+        f.minutes += this.parseWorkingHoursToMinutes(r.working_hours);
+      }
+    }
+    const leave = await this.approvedLeaveOn(date, ids);
+    return { company, calendar, employees, folds, leave, dayType: calendar.dayType(date) };
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Daily views (admin)
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Present / absent / on leave / late for one date. Each employee is counted once, in exactly one of
+   * present, on leave or absent (a punch beats leave). Nobody is "absent" on a weekly off or holiday.
    */
   async getDailySummary(date: string, companyId: number) {
-    // Get all active employees for the company
-    const employees: User[] = await this.attendanceRepository.manager
-      .getRepository(User)
-      .createQueryBuilder('emp')
-      .where('emp.companyId = :companyId', { companyId })
-      .andWhere('emp.isActive = true')
-      .andWhere('emp.isDeleted = false')
-      .getMany();
-
+    this.assertDateKey(date);
+    const { employees, folds, leave, dayType } = await this.loadDay(date, companyId);
     const totalEmployees = employees.length;
-    if (totalEmployees === 0) {
-      return { date, present: 0, absent: 0, onLeave: 0, lateCheckIns: 0, avgWorkingHours: 0, totalEmployees: 0 };
-    }
-
-    const employeeIds = employees.map((e: any) => e.employee_id || e.id);
-
-    // Get attendance records for the date
-    const records = await this.attendanceRepository
-      .createQueryBuilder('a')
-      .leftJoinAndSelect('a.employee', 'emp')
-      .where('a.attendance_date = :date', { date })
-      .andWhere('emp.companyId = :companyId', { companyId })
-      .getMany();
-
-    // Get approved leave applications overlapping the date
-    const leaveRepo = this.attendanceRepository.manager.getRepository(LeaveApplication);
-    const leaveRows: any[] = await leaveRepo
-      .createQueryBuilder('l')
-      .select('l.employee_id')
-      .where('l.status = :status', { status: 'Approved' })
-      .andWhere('l.from_date <= :date', { date })
-      .andWhere('l.to_date >= :date', { date })
-      .andWhere('l.employee_id IN (:...ids)', { ids: employeeIds })
-      .getRawMany();
-
-    const leaveEmployeeIds: number[] = leaveRows.map(r => r.l_employee_id);
-    const onLeaveSet = new Set(leaveEmployeeIds);
 
     let present = 0;
     let lateCheckIns = 0;
-    let totalWorkingMinutes = 0;
-    let workingMinutesCount = 0;
-
-    for (const record of records) {
-      const empId = (record.employee as any)?.id;
-      if (!onLeaveSet.has(empId)) {
+    let onLeave = 0;
+    let minutes = 0;
+    let withMinutes = 0;
+    for (const e of employees) {
+      const f = folds.get(e.id);
+      if (f) {
         present++;
-      }
-      // Late check-in: punch_in after 09:30 AM
-      if (record.punch_in) {
-        const punchInDate = new Date(record.punch_in);
-        const punchInHour = punchInDate.getHours();
-        const punchInMin = punchInDate.getMinutes();
-        if (punchInHour > 9 || (punchInHour === 9 && punchInMin > 30)) {
-          lateCheckIns++;
-        }
-      }
-      // Compute average working hours safely
-      if (record.working_hours) {
-        const mins = this.parseWorkingHoursToMinutes(record.working_hours);
-        if (mins > 0) {
-          totalWorkingMinutes += mins;
-          workingMinutesCount++;
-        }
+        if (f.late) lateCheckIns++;
+        if (f.minutes > 0) { minutes += f.minutes; withMinutes++; }
+      } else if (leave.has(e.id)) {
+        onLeave++;
       }
     }
-
-    const onLeave = Array.from(onLeaveSet).filter(id => employeeIds.includes(id)).length;
-    const absent = Math.max(0, totalEmployees - present - onLeave);
-    const avgWorkingHours = workingMinutesCount > 0
-      ? Math.round((totalWorkingMinutes / workingMinutesCount / 60) * 100) / 100
-      : 0;
-
+    const absent = dayType === 'working' ? totalEmployees - present - onLeave : 0;
     return {
       date,
+      dayType,
       totalEmployees,
       present,
       absent,
       onLeave,
       lateCheckIns,
-      avgWorkingHours,
+      avgWorkingHours: withMinutes > 0 ? Math.round((minutes / withMinutes / 60) * 100) / 100 : 0,
     };
   }
 
-  /**
-   * Returns all employees with their attendance status for a specific date and company.
-   * Includes employees with no attendance record (marked as Absent).
-   */
+  /** Every active employee with their status for a date (one row each, sessions folded). */
   async getAttendanceByDate(date: string, companyId: number) {
-    // Get all active employees for the company
-    const employees: User[] = await this.attendanceRepository.manager
-      .getRepository(User)
-      .createQueryBuilder('emp')
-      .where('emp.companyId = :companyId', { companyId })
-      .andWhere('emp.isActive = true')
-      .andWhere('emp.isDeleted = false')
-      .getMany();
+    this.assertDateKey(date);
+    const { company, employees, folds, leave, dayType } = await this.loadDay(date, companyId);
+    const tz = company.timezone;
 
-    if (employees.length === 0) return [];
+    const duration = (mins: number) => (mins === 0 ? '0h:00m' : `${Math.floor(mins / 60)}h:${String(mins % 60).padStart(2, '0')}m`);
 
-    const employeeIds = employees.map((e: any) => e.employee_id || e.id);
-
-    // Get attendance records for the date
-    const records = await this.attendanceRepository
-      .createQueryBuilder('a')
-      .leftJoinAndSelect('a.employee', 'emp')
-      .where('a.attendance_date = :date', { date })
-      .andWhere('emp.companyId = :companyId', { companyId })
-      .orderBy('a.session_number', 'ASC')
-      .getMany();
-
-    // Get approved leaves for these employees on this date
-    const leaveRepo = this.attendanceRepository.manager.getRepository(LeaveApplication);
-    const leaveRows: any[] = await leaveRepo
-      .createQueryBuilder('l')
-      .select('l.employee_id')
-      .where('l.status = :status', { status: 'Approved' })
-      .andWhere('l.from_date <= :date', { date })
-      .andWhere('l.to_date >= :date', { date })
-      .andWhere('l.employee_id IN (:...ids)', { ids: employeeIds })
-      .getRawMany();
-
-    const onLeaveSet = new Set<number>(leaveRows.map(r => r.l_employee_id));
-
-    // Build a map: employeeId → latest attendance record
-    const attendanceMap = new Map<number, Attendance>();
-    for (const record of records) {
-      const empId = (record.employee as any)?.id;
-      if (empId) attendanceMap.set(empId, record);
-    }
-
-    const formatTime = (ts: Date | null): string | null => {
-      if (!ts) return null;
-      return new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
-    };
-
-    const formatDuration = (workingHours: any): string => {
-      const totalMins = this.parseWorkingHoursToMinutes(workingHours);
-      if (totalMins === 0) return '0h:00m';
-      const h = Math.floor(totalMins / 60);
-      const m = totalMins % 60;
-      return `${h}h:${String(m).padStart(2, '0')}m`;
-    };
-
-    return employees.map((emp: any) => {
-      const empId = emp.employee_id || emp.id;
-      const record = attendanceMap.get(empId);
-      const isOnLeave = onLeaveSet.has(empId);
-
-      let status: string = 'Absent';
-      if (isOnLeave) {
-        status = 'Leave';
-      } else if (record) {
-        if (record.punch_in) {
-          const punchInDate = new Date(record.punch_in);
-          const h = punchInDate.getHours();
-          const m = punchInDate.getMinutes();
-          status = (h > 9 || (h === 9 && m > 30)) ? 'Late' : 'Present';
-        } else {
-          status = record.status || 'Present';
-        }
-      }
+    return employees.map((emp) => {
+      const f = folds.get(emp.id);
+      let status: string;
+      if (f) status = f.late ? 'Late' : 'Present';
+      else if (leave.has(emp.id)) status = 'Leave';
+      else if (dayType === 'holiday') status = 'Holiday';
+      else if (dayType === 'weekly_off') status = 'Weekly Off';
+      else status = 'Absent';
 
       return {
-        id: empId,
-        name: emp.full_name || emp.fullName || '',
-        designation: emp.designation_id ? String(emp.designation_id) : '',
-        avatar: emp.avatar || null,
+        id: emp.id,
+        name: emp.fullName || '',
+        designation: emp.designationId ? String(emp.designationId) : '',
+        avatar: (emp as any).avatar || null,
         status,
-        entryTime: record ? formatTime(record.punch_in) : null,
-        exitTime: record ? formatTime(record.punch_out) : null,
-        duration: record ? formatDuration(record.working_hours) : '0h:00m',
+        entryTime: f ? this.formatTime(f.firstIn, tz) : null,
+        exitTime: f && !f.open ? this.formatTime(f.lastOut, tz) : null,
+        duration: duration(f?.minutes ?? 0),
       };
     });
   }
@@ -380,328 +374,278 @@ export class AttendanceService {
     return attendance;
   }
 
+  // ---------------------------------------------------------------------------------------------------------------
+  // One employee, one month
+  // ---------------------------------------------------------------------------------------------------------------
+
   /**
-   * Calculate attendance percentage for a given employee for a specific month/year,
-   * excluding holidays and weekends.
+   * The month for one employee, day by day, on the company's calendar.
+   *
+   * Only **working days** count (not weekly offs, not holidays), only days **from the joining date** up to **today**
+   * (in the company's time zone), never future days. Each working day is exactly one of present / on leave / absent
+   * (a punch beats leave; a half-day leave without a punch is half leave, half absent).
+   * `percentage` = present days / working days.
    */
-  async getEmployeeMonthlyPercentage(employeeId: number, month: number, year: number, companyId?: number) {
-    const lastDayOfMonth = new Date(year, month, 0).getDate();
-    const monthStr = String(month).padStart(2, '0');
-    const startStr = `${year}-${monthStr}-01`;
-    const endStr = `${year}-${monthStr}-${String(lastDayOfMonth).padStart(2, '0')}`;
+  private async monthFor(employee: User, month: number, year: number) {
+    const { start, end } = monthRange(year, month);
+    const { company, calendar } = await this.companies.calendar(employee.companyId, start, end);
+    const today = calendar.today();
+    const from = employee.joiningDate ? maxKey(start, toKey(employee.joiningDate as any)) : start;
+    const to = minKey(end, today);
 
-    const startDate = new Date(year, month - 1, 1);
-    const endDate = new Date(year, month, 0);
+    const punched = new Set<DateKey>();
+    const leaveDays = new Map<DateKey, number>();
+    if (from <= to) {
+      const rows: Array<{ d: string }> = await this.attendanceRepository
+        .createQueryBuilder('a')
+        .select("to_char(a.attendance_date, 'YYYY-MM-DD')", 'd')
+        .where('a.employee_id = :id', { id: employee.id })
+        .andWhere('a.attendance_date BETWEEN :from AND :to', { from, to })
+        .andWhere('a.punch_in IS NOT NULL')
+        .distinct(true)
+        .getRawMany();
+      for (const r of rows) punched.add(r.d);
 
-    // Fetch holidays in the range
-    const holidayWhere: any = { holiday_date: Between(startDate, endDate) };
-    if (companyId) holidayWhere.company_id = companyId;
-    const holidays = await this.holidayRepository.find({ where: holidayWhere });
-    const holidaySet = new Set(
-      holidays.map(h => {
-        if (typeof h.holiday_date === 'string') return (h.holiday_date as string).slice(0, 10);
-        const d = new Date(h.holiday_date);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      })
-    );
-
-    // Fetch attendance records for employee in range
-    const records = await this.attendanceRepository.createQueryBuilder('a')
-      .where('a.employeeId = :employeeId', { employeeId })
-      .andWhere('a.attendance_date BETWEEN :start AND :end', { start: startStr, end: endStr })
-      .getMany();
-
-    const presentDaysSet = new Set<string>();
-    for (const r of records) {
-      let dayKey = '';
-      if (typeof r.attendance_date === 'string') {
-        dayKey = (r.attendance_date as string).slice(0, 10);
-      } else if (r.attendance_date instanceof Date) {
-        dayKey = `${r.attendance_date.getFullYear()}-${String(r.attendance_date.getMonth() + 1).padStart(2, '0')}-${String(r.attendance_date.getDate()).padStart(2, '0')}`;
-      } else {
-        const d = new Date(r.attendance_date as any);
-        dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const leaves: Array<{ from_date: string; to_date: string; duration: string }> = await this.attendanceRepository.manager
+        .getRepository(LeaveApplication)
+        .createQueryBuilder('l')
+        .select(["to_char(l.from_date, 'YYYY-MM-DD') AS from_date", "to_char(l.to_date, 'YYYY-MM-DD') AS to_date", 'l.duration AS duration'])
+        .where('l.employee_id = :id', { id: employee.id })
+        .andWhere('l.status = :status', { status: 'Approved' })
+        .andWhere('l.from_date <= :to AND l.to_date >= :from', { from, to })
+        .getRawMany();
+      for (const l of leaves) {
+        const frac = l.duration === 'Half Day' ? 0.5 : 1;
+        for (const d of eachDay(maxKey(l.from_date, from), minKey(l.to_date, to))) {
+          leaveDays.set(d, Math.max(leaveDays.get(d) ?? 0, frac));
+        }
       }
-      const isPresent = (r.status && r.status.toLowerCase() !== 'absent') || (r.punch_in != null || r.punch_out != null);
-      if (isPresent) presentDaysSet.add(dayKey);
     }
 
-    // Compute working days up to today (if current month) or up to end of month
-    const now = new Date();
-    const isCurrentMonth = now.getFullYear() === year && (now.getMonth() + 1) === month;
-    const maxDay = isCurrentMonth ? Math.min(now.getDate(), lastDayOfMonth) : lastDayOfMonth;
-
-    const days: string[] = [];
-    for (let dayNum = 1; dayNum <= maxDay; dayNum++) {
-      const d = new Date(year, month - 1, dayNum);
-      const key = `${year}-${monthStr}-${String(dayNum).padStart(2, '0')}`;
-      const dayOfWeek = d.getDay();
-      if (dayOfWeek === 0 || dayOfWeek === 6) continue; // skip weekends
-      if (holidaySet.has(key)) continue;
-      days.push(key);
+    let totalDays = 0;
+    let presentDays = 0;
+    let onLeaveDays = 0;
+    let absentDays = 0;
+    if (from <= to) {
+      for (const d of calendar.workingDays(from, to)) {
+        totalDays++;
+        if (punched.has(d)) presentDays++;
+        else {
+          const frac = leaveDays.get(d) ?? 0;
+          onLeaveDays += frac;
+          absentDays += 1 - frac;
+        }
+      }
     }
-    const totalDays = days.length;
-
-    const presentDays = Array.from(presentDaysSet).filter(d => days.includes(d)).length;
-    const absentDays = Math.max(0, totalDays - presentDays);
     const percentage = totalDays > 0 ? Math.round((presentDays / totalDays) * 100) : 0;
-
-    return { employeeId, month, year, companyId: companyId ?? null, totalDays, presentDays, absentDays, percentage, holidaySet };
+    return { company, calendar, totalDays, presentDays, absentDays, onLeaveDays, percentage };
   }
 
-  /**
-   * Returns attendance statistics for an employee for a specific month.
-   * Useful for the employee reports screen.
-   */
+  private async employeeOrFail(employeeId: number): Promise<User> {
+    const e = await this.userRepository.findOne({ where: { id: employeeId, isDeleted: false } });
+    if (!e) throw new NotFoundException('Employee not found');
+    return e;
+  }
+
+  async getEmployeeMonthlyPercentage(employeeId: number, month: number, year: number, companyId?: number) {
+    const employee = await this.employeeOrFail(employeeId);
+    const m = await this.monthFor(employee, month, year);
+    return {
+      employeeId, month, year,
+      companyId: companyId ?? employee.companyId,
+      totalDays: m.totalDays,
+      presentDays: m.presentDays,
+      absentDays: m.absentDays,
+      onLeaveDays: m.onLeaveDays,
+      percentage: m.percentage,
+    };
+  }
+
+  /** Monthly numbers and the daily-hours chart for the employee reports screen. */
   async getEmployeeStats(employeeId: number, month: number, year: number) {
-    const lastDayOfMonth = new Date(year, month, 0).getDate();
-    const monthStr = String(month).padStart(2, '0');
-    const startStr = `${year}-${monthStr}-01`;
-    const endStr = `${year}-${monthStr}-${String(lastDayOfMonth).padStart(2, '0')}`;
+    const employee = await this.employeeOrFail(employeeId);
+    const { start, end } = monthRange(year, month);
+    const summary = await this.monthFor(employee, month, year);
 
-    // Get attendance records
-    const records = await this.attendanceRepository.createQueryBuilder('a')
-      .where('a.employeeId = :employeeId', { employeeId })
-      .andWhere('a.attendance_date BETWEEN :start AND :end', { start: startStr, end: endStr })
+    // Hours per day: all of a day's sessions added together (a day with two sessions is one bar, not two).
+    const rows: Array<{ d: string; working_hours: any }> = await this.attendanceRepository
+      .createQueryBuilder('a')
+      .select("to_char(a.attendance_date, 'YYYY-MM-DD')", 'd')
+      .addSelect('a.working_hours', 'working_hours')
+      .where('a.employee_id = :id', { id: employeeId })
+      .andWhere('a.attendance_date BETWEEN :start AND :end', { start, end })
       .orderBy('a.attendance_date', 'ASC')
-      .getMany();
+      .getRawMany();
+    const byDay = new Map<string, number>();
+    for (const r of rows) byDay.set(r.d, (byDay.get(r.d) ?? 0) + this.parseWorkingHoursToMinutes(r.working_hours));
 
-    // Get total leaves taken in this month
-    const leaveRepo = this.attendanceRepository.manager.getRepository(LeaveApplication);
-    const leaves = await leaveRepo.createQueryBuilder('l')
-      .where('l.employee_id = :employeeId', { employeeId })
-      .andWhere('l.status = :status', { status: 'Approved' })
-      .andWhere(
-        '((l.from_date <= :end AND l.to_date >= :start))',
-        { start: startStr, end: endStr }
-      )
-      .getMany();
-
-    let totalWorkingMinutes = 0;
-    let daysWithWorkingHours = 0;
-    const dailyWorkingHours: any[] = [];
-
-    // Map records to chart data
-    for (const record of records) {
-      let mins = 0;
-      if (record.working_hours) {
-        mins = this.parseWorkingHoursToMinutes(record.working_hours);
-        if (mins > 0) {
-          totalWorkingMinutes += mins;
-          daysWithWorkingHours++;
-        }
-      }
-      dailyWorkingHours.push({
-        date: record.attendance_date,
-        hours: Math.round((mins / 60) * 10) / 10,
-      });
+    let totalMinutes = 0;
+    let daysWithHours = 0;
+    const chartData: Array<{ date: string; hours: number }> = [];
+    for (const [date, mins] of byDay) {
+      if (mins > 0) { totalMinutes += mins; daysWithHours++; }
+      chartData.push({ date, hours: Math.round((mins / 60) * 10) / 10 });
     }
-
-    const { totalDays, presentDays, percentage, holidaySet } = await this.getEmployeeMonthlyPercentage(employeeId, month, year);
-
-    // Calculate actual on-leave working days
-    let onLeaveDays = 0;
-    for (const leave of leaves) {
-      const from = new Date(leave.from_date);
-      const to = new Date(leave.to_date);
-      for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-        const dYear = d.getFullYear();
-        const dMonth = d.getMonth() + 1;
-        if (dYear === year && dMonth === month) {
-          const dayOfWeek = d.getDay();
-          if (dayOfWeek !== 0 && dayOfWeek !== 6) { // skip weekends
-            const dStr = `${dYear}-${String(dMonth).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-            if (!holidaySet || !holidaySet.has(dStr)) {
-              onLeaveDays++;
-            }
-          }
-        }
-      }
-    }
-
-    const netAbsentDays = Math.max(0, totalDays - presentDays - onLeaveDays);
 
     return {
       monthlySummary: {
-        totalDays,
-        presentDays,
-        absentDays: netAbsentDays,
-        onLeaveDays,
-        attendancePercentage: percentage,
-        avgWorkingHours: daysWithWorkingHours > 0
-          ? Math.round((totalWorkingMinutes / daysWithWorkingHours / 60) * 10) / 10
-          : 0,
+        totalDays: summary.totalDays,
+        presentDays: summary.presentDays,
+        absentDays: summary.absentDays,
+        onLeaveDays: summary.onLeaveDays,
+        attendancePercentage: summary.percentage,
+        avgWorkingHours: daysWithHours > 0 ? Math.round((totalMinutes / daysWithHours / 60) * 10) / 10 : 0,
       },
-      chartData: dailyWorkingHours,
+      chartData,
     };
   }
 
   async getEmployeeAttendanceHistory(employeeId: number, month: number, year: number) {
-    const lastDayOfMonth = new Date(year, month, 0).getDate();
-    const monthStr = String(month).padStart(2, '0');
-    const startStr = `${year}-${monthStr}-01`;
-    const endStr = `${year}-${monthStr}-${String(lastDayOfMonth).padStart(2, '0')}`;
+    const employee = await this.employeeOrFail(employeeId);
+    const { start, end } = monthRange(year, month);
+    const { company } = await this.companies.calendar(employee.companyId, start, end);
+    const tz = company.timezone;
+    const starts = await this.shiftStarts(employee.companyId);
 
-    // Fetch attendance records sorted newest first
     const records = await this.attendanceRepository.createQueryBuilder('a')
-      .where('a.employeeId = :employeeId', { employeeId })
-      .andWhere('a.attendance_date BETWEEN :start AND :end', { start: startStr, end: endStr })
+      .where('a.employee_id = :employeeId', { employeeId })
+      .andWhere('a.attendance_date BETWEEN :start AND :end', { start, end })
       .orderBy('a.attendance_date', 'DESC')
+      .addOrderBy('a.session_number', 'DESC')
       .getMany();
 
-    // Get approved leaves in this period
-    const leaveRepo = this.attendanceRepository.manager.getRepository(LeaveApplication);
-    const leaves: any[] = await leaveRepo.createQueryBuilder('l')
-      .leftJoinAndSelect('l.leave_type', 'lt')
+    const leaves: Array<{ from_date: string; to_date: string; type_name: string | null }> = await this.attendanceRepository.manager
+      .getRepository(LeaveApplication)
+      .createQueryBuilder('l')
+      .leftJoin('l.leave_type', 'lt')
+      .select(["to_char(l.from_date, 'YYYY-MM-DD') AS from_date", "to_char(l.to_date, 'YYYY-MM-DD') AS to_date", 'lt.type_name AS type_name'])
       .where('l.employee_id = :employeeId', { employeeId })
       .andWhere('l.status = :status', { status: 'Approved' })
-      .andWhere('l.from_date <= :end AND l.to_date >= :start', { start: startStr, end: endStr })
-      .getMany();
-
-    // Build a set of leave dates
+      .andWhere('l.from_date <= :end AND l.to_date >= :start', { start, end })
+      .getRawMany();
     const leaveDateMap = new Map<string, string>();
-    for (const leave of leaves) {
-      const from = new Date(leave.from_date);
-      const to = new Date(leave.to_date);
-      for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        leaveDateMap.set(key, leave.leave_type?.type_name || 'Leave');
-      }
+    for (const l of leaves) {
+      for (const d of eachDay(maxKey(l.from_date, start), minKey(l.to_date, end))) leaveDateMap.set(d, l.type_name || 'Leave');
     }
 
-    const formatTime = (ts: Date | null): string | null => {
-      if (!ts) return null;
-      return new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
-    };
+    const worked = (mins: number) => (mins === 0 ? '0h 0m' : `${Math.floor(mins / 60)}h ${mins % 60}m`);
 
-    const formatWorkedHours = (workingHours: any): string => {
-      const totalMins = this.parseWorkingHoursToMinutes(workingHours);
-      if (totalMins === 0) return '0h 0m';
-      const h = Math.floor(totalMins / 60);
-      const m = totalMins % 60;
-      return `${h}h ${m}m`;
-    };
-
-    const getStatus = (record: Attendance, dateKey: string): string => {
-      if (leaveDateMap.has(dateKey)) return 'Leave';
-      if (!record.punch_in) return 'Absent';
-      const punchInDate = new Date(record.punch_in);
-      const h = punchInDate.getHours();
-      const m = punchInDate.getMinutes();
-      return (h > 9 || (h === 9 && m > 30)) ? 'Late' : 'Present';
-    };
-
-    return records.map(record => {
-      let dateKey = '';
-      if (typeof record.attendance_date === 'string') {
-        dateKey = (record.attendance_date as string).slice(0, 10);
-      } else if (record.attendance_date instanceof Date) {
-        dateKey = `${record.attendance_date.getFullYear()}-${String(record.attendance_date.getMonth() + 1).padStart(2, '0')}-${String(record.attendance_date.getDate()).padStart(2, '0')}`;
-      } else {
-        const d = new Date(record.attendance_date as any);
-        dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return records.map((record) => {
+      const dateKey = toKey(record.attendance_date as any);
+      let status: string;
+      if (leaveDateMap.has(dateKey)) status = 'Leave';
+      else if (!record.punch_in) status = 'Absent';
+      else {
+        const shiftStart = record.shiftId != null ? starts.get(record.shiftId) : null;
+        // only the first session of the day can be late (a 14:00 return after lunch is not)
+        status = record.session_number === 1 && isLate(record.punch_in, tz, shiftStart, String(company.workStartTime), company.lateGraceMinutes) ? 'Late' : 'Present';
       }
-
-      const status = getStatus(record, dateKey);
       return {
         date: dateKey,
-        punchIn: formatTime(record.punch_in),
-        punchOut: formatTime(record.punch_out),
-        workedHours: formatWorkedHours(record.working_hours),
+        punchIn: this.formatTime(record.punch_in, tz),
+        punchOut: this.formatTime(record.punch_out, tz),
+        workedHours: worked(this.parseWorkingHoursToMinutes(record.working_hours)),
         status,
         leaveType: leaveDateMap.get(dateKey) || null,
       };
     });
   }
 
+  // ---------------------------------------------------------------------------------------------------------------
+  // Company report
+  // ---------------------------------------------------------------------------------------------------------------
+
   /**
-   * Returns monthly attendance statistics for a whole company.
-   * Uses a single bulk query instead of per-day getDailySummary calls to avoid N+1 performance issues.
+   * Monthly numbers for a whole company, counted in the database (one row per day) and on the company's calendar.
+   *
+   *  - "present" = people with a punch that day (a person with three sessions is one present day);
+   *  - "late" = the person's FIRST punch of the day is after (shift start or company start) + grace, measured in the
+   *    company's time zone (same rule as `isLate`);
+   *  - `avgAttendance` = present days on working days / (people who had already joined x working days so far);
+   *  - `avgPresentPerDay` = present on working days / working days so far;
+   *  - hours are summed per person-day, then averaged over person-days that have hours.
    */
   async getCompanyMonthlyStats(companyId: number, month: number, year: number) {
-    const lastDayOfMonth = new Date(year, month, 0).getDate();
-    const monthStr = String(month).padStart(2, '0');
-    const startStr = `${year}-${monthStr}-01`;
-    const endStr = `${year}-${monthStr}-${String(lastDayOfMonth).padStart(2, '0')}`;
+    const { start, end } = monthRange(year, month);
+    const { company, calendar } = await this.companies.calendar(companyId, start, end);
 
-    // Total active employees for company
-    const totalEmployees = await this.userRepository.count({
+    const rows: Array<{ date: string; present: number; late: number; mins: number; counted: number }> =
+      await this.attendanceRepository.query(
+        `WITH sessions AS (
+           SELECT a.attendance_date AS d, a.employee_id AS emp, a.punch_in,
+                  floor(EXTRACT(EPOCH FROM a.working_hours) / 60) AS mins,
+                  (a.punch_in AT TIME ZONE $4)::time AS local_t,
+                  COALESCE(s.from_time, $5::time) AS start_t
+             FROM attendance a
+             JOIN employees e ON e.employee_id = a.employee_id
+             LEFT JOIN shift_timings s ON s.shift_id = a.shift_id
+            WHERE a.attendance_date BETWEEN $1 AND $2
+              AND e.company_id = $3
+              AND e.is_active = true
+              AND e.is_deleted = false
+         ), person_days AS (
+           SELECT d, emp,
+                  bool_or(punch_in IS NOT NULL) AS punched,
+                  (array_agg((EXTRACT(HOUR FROM local_t) * 60 + EXTRACT(MINUTE FROM local_t))
+                             > (EXTRACT(HOUR FROM start_t) * 60 + EXTRACT(MINUTE FROM start_t) + $6)
+                             ORDER BY punch_in ASC) FILTER (WHERE punch_in IS NOT NULL))[1] AS late,
+                  COALESCE(sum(mins) FILTER (WHERE mins > 0), 0) AS mins
+             FROM sessions
+            GROUP BY d, emp
+         )
+         SELECT to_char(d, 'YYYY-MM-DD')                                  AS date,
+                (count(*) FILTER (WHERE punched))::int                     AS present,
+                (count(*) FILTER (WHERE punched AND late))::int            AS late,
+                COALESCE(sum(mins), 0)::bigint                             AS mins,
+                (count(*) FILTER (WHERE mins > 0))::int                    AS counted
+           FROM person_days
+          GROUP BY d
+          ORDER BY d`,
+        [start, end, companyId, company.timezone, String(company.workStartTime), company.lateGraceMinutes],
+      );
+
+    // Who counts on which day: active people who had already joined.
+    const people = await this.userRepository.find({
       where: { companyId, isActive: true, isDeleted: false },
+      select: { id: true, joiningDate: true },
     });
+    const joined = people.map((p) => (p.joiningDate ? toKey(p.joiningDate as any) : '0000-00-00'));
+    const totalEmployees = people.length;
 
-    // Single query: fetch all attendance records for the company for the entire month
-    const records = await this.attendanceRepository
-      .createQueryBuilder('a')
-      .leftJoinAndSelect('a.employee', 'emp')
-      .where('a.attendance_date BETWEEN :start AND :end', { start: startStr, end: endStr })
-      .andWhere('emp.companyId = :companyId', { companyId })
-      .andWhere('emp.isActive = true')
-      .andWhere('emp.isDeleted = false')
-      .getMany();
-
-    // Group records by date string for trend data
-    const byDate = new Map<string, Attendance[]>();
-    for (const record of records) {
-      let dateKey = '';
-      if (typeof record.attendance_date === 'string') {
-        dateKey = (record.attendance_date as string).slice(0, 10);
-      } else if (record.attendance_date instanceof Date) {
-        dateKey = `${record.attendance_date.getFullYear()}-${String(record.attendance_date.getMonth() + 1).padStart(2, '0')}-${String(record.attendance_date.getDate()).padStart(2, '0')}`;
-      } else {
-        const d = new Date(record.attendance_date as any);
-        dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      }
-      if (!byDate.has(dateKey)) byDate.set(dateKey, []);
-      byDate.get(dateKey)!.push(record);
-    }
+    const today = calendar.today();
+    const workingSoFar = calendar.workingDays(start, minKey(end, today));
+    let expectedLogs = 0;
+    for (const d of workingSoFar) expectedLogs += joined.filter((j) => j <= d).length;
 
     let totalPresent = 0;
     let totalLate = 0;
-    let totalWorkingMins = 0;
-    let recordsCount = 0;
-    const trendData: any[] = [];
-
-    for (const [date, dayRecords] of Array.from(byDate.entries()).sort()) {
-      let dayPresent = 0;
-      let dayLate = 0;
-
-      for (const record of dayRecords) {
-        if (record.punch_in) {
-          dayPresent++;
-          const punchInDate = new Date(record.punch_in);
-          const h = punchInDate.getHours();
-          const m = punchInDate.getMinutes();
-          if (h > 9 || (h === 9 && m > 30)) dayLate++;
-        }
-        if (record.working_hours) {
-          const mins = this.parseWorkingHoursToMinutes(record.working_hours);
-          if (mins > 0) {
-            totalWorkingMins += mins;
-            recordsCount++;
-          }
-        }
-      }
-
-      totalPresent += dayPresent;
-      totalLate += dayLate;
-      trendData.push({ date, present: dayPresent, late: dayLate });
+    let presentOnWorkingDays = 0;
+    let totalMins = 0;
+    let personDaysWithHours = 0;
+    const trendData: Array<{ date: string; present: number; late: number; dayType: string }> = [];
+    for (const r of rows) {
+      totalPresent += r.present;
+      totalLate += r.late;
+      totalMins += Number(r.mins);
+      personDaysWithHours += r.counted;
+      if (calendar.isWorkingDay(r.date)) presentOnWorkingDays += r.present;
+      trendData.push({ date: r.date, present: r.present, late: r.late, dayType: calendar.dayType(r.date) });
     }
-
-    const daysWithData = byDate.size || 1;
-    const totalExpectedLogs = totalEmployees * daysWithData;
-    const avgAttendance = totalExpectedLogs > 0
-      ? Math.min(100, Math.round((totalPresent / totalExpectedLogs) * 100))
-      : 0;
 
     return {
       companySummary: {
         totalPresent,
         totalLate,
         totalEmployees,
-        avgAttendance,
-        avgWorkingHours: recordsCount > 0 ? Math.round((totalWorkingMins / recordsCount / 60) * 10) / 10 : 0,
+        workingDays: workingSoFar.length,
+        avgPresentPerDay: workingSoFar.length > 0 ? Math.round(presentOnWorkingDays / workingSoFar.length) : 0,
+        avgAttendance: expectedLogs > 0 ? Math.min(100, Math.round((presentOnWorkingDays / expectedLogs) * 100)) : 0,
+        avgWorkingHours: personDaysWithHours > 0 ? Math.round((totalMins / personDaysWithHours / 60) * 10) / 10 : 0,
       },
       trendData,
     };
   }
 }
+
+// Re-exported for tests that want to reason about the same calendar the service uses.
+export type { CompanyCalendar };

@@ -4,6 +4,7 @@ import { Repository } from 'typeorm';
 import { ShiftTiming } from '../entities/shift-timing.entity';
 import { ShiftTimingDto } from '../dto/shift-timing.dto';
 
+/** Every method takes the caller's company id (from the token's user), never one supplied by the client. */
 @Injectable()
 export class ShiftTimingService {
   constructor(
@@ -11,8 +12,8 @@ export class ShiftTimingService {
     private shiftTimingRepository: Repository<ShiftTiming>,
   ) {}
 
-  async create(ShiftTimingDto: ShiftTimingDto): Promise<ShiftTiming> {
-    const shiftTiming = this.shiftTimingRepository.create(ShiftTimingDto);
+  async create(companyId: number, dto: ShiftTimingDto): Promise<ShiftTiming> {
+    const shiftTiming = this.shiftTimingRepository.create({ ...dto, company_id: companyId });
     return await this.shiftTimingRepository.save(shiftTiming);
   }
 
@@ -22,9 +23,10 @@ export class ShiftTimingService {
     });
   }
 
-  async findOne(id: number): Promise<ShiftTiming> {
+  /** Throws 404 if the shift does not exist *or belongs to another company*. */
+  async findOne(id: number, companyId: number): Promise<ShiftTiming> {
     const shiftTiming = await this.shiftTimingRepository.findOne({
-      where: { shift_id: id },
+      where: { shift_id: id, company_id: companyId },
     });
     if (!shiftTiming) {
       throw new NotFoundException('Shift timing not found');
@@ -32,14 +34,14 @@ export class ShiftTimingService {
     return shiftTiming;
   }
 
-  async update(id: number, ShiftTimingDto: ShiftTimingDto): Promise<ShiftTiming> {
-    const shiftTiming = await this.findOne(id);
-    await this.shiftTimingRepository.update(id, ShiftTimingDto);
-    return await this.findOne(id);
+  async update(id: number, companyId: number, dto: ShiftTimingDto): Promise<ShiftTiming> {
+    await this.findOne(id, companyId);
+    await this.shiftTimingRepository.update({ shift_id: id, company_id: companyId }, { ...dto, company_id: companyId });
+    return await this.findOne(id, companyId);
   }
 
-  async remove(id: number): Promise<void> {
-    const shiftTiming = await this.findOne(id);
+  async remove(id: number, companyId: number): Promise<void> {
+    const shiftTiming = await this.findOne(id, companyId);
     await this.shiftTimingRepository.remove(shiftTiming);
   }
 }

@@ -18,8 +18,8 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState, useRef } from 'react';
 import {
-  ActivityIndicator,
   Animated,
+  RefreshControl,
   Dimensions,
   Modal,
   ScrollView,
@@ -42,6 +42,9 @@ const MONTHS = [
 import { useRouter } from 'expo-router';
 
 import { useTheme } from '@/context/ThemeContext';
+import { SkeletonChart, SkeletonGroup, SkeletonStatGrid } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 
 export default function ReportsScreen() {
   const router = useRouter();
@@ -56,14 +59,20 @@ export default function ReportsScreen() {
 
   const [companyStats, setCompanyStats] = useState<any>(null);
   const [employees, setEmployees] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+  // Starts true so the first frame is a skeleton, not misleading zeroed KPIs ("0% attendance, 100% absent").
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
-  const fetchData = useCallback(async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current report on screen instead of replacing it with the skeleton.
+  const fetchData = useCallback(async (isRefresh = false) => {
     if (!userDetails?.companyId) return;
-    setLoading(true);
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setLoadError(false);
     try {
       const [statsData, empData] = await Promise.all([
         getCompanyStats(userDetails.companyId, selectedMonth, selectedYear),
@@ -72,9 +81,12 @@ export default function ReportsScreen() {
       setCompanyStats(statsData);
       setEmployees(Array.isArray(empData) ? empData : []);
     } catch (err) {
-      console.error('Failed to load reports data:', err);
+      console.error('Failed to load reports data:', err instanceof Error ? err.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh the report');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [userDetails?.companyId, selectedMonth, selectedYear]);
 
@@ -103,10 +115,12 @@ export default function ReportsScreen() {
 
   // ── Derived key metrics ──
   const summary = companyStats?.companySummary;
-  const trendData: { date: string; present: number; late: number }[] =
+  const trendData: { date: string; present: number; late: number; dayType?: string }[] =
     companyStats?.trendData ?? [];
 
-  const totalEmployees = employees.length;
+  // Numbers come from the server, which counts on the company's own calendar (working days, weekly offs, holidays,
+  // joining dates). The app must not re-derive them from the trend list: that list also contains days off.
+  const totalEmployees = summary?.totalEmployees ?? employees.length;
   const attendancePct = summary?.avgAttendance ?? 0;
   const latePct =
     summary && summary.totalPresent > 0
@@ -114,10 +128,10 @@ export default function ReportsScreen() {
       : 0;
   const avgWorkHours = summary?.avgWorkingHours ?? 0;
 
-  const daysWithData = trendData.length || 1;
-  const avgPresent = summary ? Math.round(summary.totalPresent / daysWithData) : 0;
-  const absentPct =
-    totalEmployees > 0 ? Math.round(((totalEmployees - avgPresent) / totalEmployees) * 100) : 0;
+  // Working days so far this month (older servers do not send it: fall back to the days that have data).
+  const daysWithData = summary?.workingDays || trendData.length || 1;
+  const avgPresent = summary?.avgPresentPerDay ?? (summary ? Math.round(summary.totalPresent / daysWithData) : 0);
+  const absentPct = summary ? Math.max(0, 100 - attendancePct) : 0;
 
   const keyMetrics = [
     {
@@ -171,10 +185,10 @@ export default function ReportsScreen() {
   ];
 
   // ── Monthly Present vs Absent Pie Chart Data for All Employees ──
-  const avgPresentEmployees = summary && daysWithData > 0 ? Math.round(summary.totalPresent / daysWithData) : 0;
+  const avgPresentEmployees = avgPresent;
   const avgAbsentEmployees = Math.max(0, totalEmployees - avgPresentEmployees);
 
-  const presentPercentage = totalEmployees > 0 ? Math.min(100, Math.max(0, Math.round((avgPresentEmployees / totalEmployees) * 100))) : (summary?.avgAttendance ?? 0);
+  const presentPercentage = summary ? Math.min(100, Math.max(0, attendancePct)) : 0;
   const absentPercentage = Math.max(0, 100 - presentPercentage);
 
   const totalPresentCount = summary?.totalPresent || 0;
@@ -254,7 +268,19 @@ export default function ReportsScreen() {
         </TouchableOpacity>
       </View>
 
-      <ScrollView style={styles.container} showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        style={styles.container}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchData(true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
+      >
         {/* Month Selector Pill */}
         <TouchableOpacity style={[styles.dateSelector, { backgroundColor: colors.card, borderColor: colors.border }]} onPress={() => setShowMonthPicker(true)} activeOpacity={0.75}>
           <View style={styles.dateSelectorLeft}>
@@ -319,10 +345,14 @@ export default function ReportsScreen() {
         </View>
 
         {loading ? (
-          <View style={styles.loaderWrapper}>
-            <ActivityIndicator size="large" color={colors.primary} />
-            <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Generating report details...</Text>
-          </View>
+          <SkeletonGroup label="Loading report" style={styles.section}>
+            <SkeletonStatGrid tiles={6} columns={2} />
+            <View style={{ marginTop: 16 }}>
+              <SkeletonChart round />
+            </View>
+          </SkeletonGroup>
+        ) : loadError && !companyStats ? (
+          <ErrorState onRetry={() => fetchData()} title="Could not load the report" />
         ) : (
           <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
             {/* Key Metrics Grid */}

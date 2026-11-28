@@ -9,6 +9,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  RefreshControl,
   ScrollView,
   Text,
   TouchableOpacity,
@@ -23,6 +24,9 @@ import ApprovalIllustration from '@/components/illustrations/ApprovalIllustratio
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useTheme } from '@/context/ThemeContext';
+import { parseDateKey } from '@/utils/date';
+import { SkeletonList } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 
 const { width } = Dimensions.get('window');
 
@@ -34,7 +38,8 @@ const statusColors: Record<string, { bg: string; text: string }> = {
 
 const formatDate = (dateStr: string) => {
   if (!dateStr) return '--';
-  return new Date(dateStr).toLocaleDateString('en-US', {
+  // Plain YYYY-MM-DD (from_date / to_date) is read as a local day; full timestamps (applied_at) parse as before.
+  return parseDateKey(dateStr).toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -50,22 +55,31 @@ export default function LeaveApprovalsScreen() {
   const { userDetails } = useAuth();
   const { isDarkMode, colors } = useTheme();
   const [leaves, setLeaves] = useState<PendingLeave[]>([]);
-  const [loading, setLoading] = useState(false);
+  // Starts true so the first frame is the skeleton, not a flash of the "No Pending Requests" empty state.
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [actionLoading, setActionLoading] = useState<Record<number, 'approve' | 'reject' | null>>({});
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
-  const fetchPendingLeaves = async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current list on screen instead of replacing it with the skeleton.
+  const fetchPendingLeaves = async (isRefresh = false) => {
     if (!userDetails?.companyId) return;
-    setLoading(true);
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setLoadError(false);
     try {
       const data = await getPendingLeaves(userDetails.companyId);
       setLeaves(data);
     } catch (err) {
-      console.error('Failed to load pending leaves:', err);
+      console.error('Failed to load pending leaves:', err instanceof Error ? err.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh leave requests');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -266,6 +280,14 @@ export default function LeaveApprovalsScreen() {
         style={styles.container}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchPendingLeaves(true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {/* Welcome Card & Illustration */}
         <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -289,10 +311,9 @@ export default function LeaveApprovalsScreen() {
         </View>
 
         {loading ? (
-          <View style={styles.loaderWrapper}>
-            <ActivityIndicator size="large" color="#6366f1" />
-            <Text style={styles.loaderText}>Syncing requests...</Text>
-          </View>
+          <SkeletonList variant="card" trailing count={2} />
+        ) : loadError && leaves.length === 0 ? (
+          <ErrorState onRetry={() => fetchPendingLeaves()} title="Could not load leave requests" />
         ) : leaves.length === 0 ? (
           <View style={[styles.emptyState, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <ClipboardList size={48} color={colors.textMuted} style={{ marginBottom: 16 }} />

@@ -1,7 +1,8 @@
 import { Injectable, UnauthorizedException, BadRequestException, NotFoundException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import { UserService } from '../services/user.service';
+import { randomBytes, timingSafeEqual } from 'crypto';
+import { PASSWORD_SALT_ROUNDS, UserService } from '../services/user.service';
 import { CompanyService } from '../services/company.service';
 import { RoleService } from '../services/role.service';
 import { DepartmentService } from '../services/department.service';
@@ -10,6 +11,15 @@ import { LeaveTypeService } from '../services/leave-type.service';
 import { ShiftTimingService } from '../services/shift-timing.service';
 import { LoginResponseDto, UserDetailsDto } from '../dto/login.dto';
 import { HomePageDetailsDto, CompanyDetailsDto, MasterDataDto } from '../dto/home-page.dto';
+
+// One message for every login failure so the API doesn't reveal which phone numbers exist.
+const INVALID_CREDENTIALS = 'Invalid phone number or password';
+
+// Matches a bcrypt hash ($2a$/$2b$/$2y$ + cost + 53 chars). Anything else in the column is legacy plaintext.
+const BCRYPT_HASH = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
+
+// Compared against when the phone number is unknown, so response time doesn't reveal whether an account exists.
+const DUMMY_HASH = bcrypt.hashSync(randomBytes(16).toString('hex'), PASSWORD_SALT_ROUNDS);
 
 @Injectable()
 export class AuthService {
@@ -24,26 +34,54 @@ export class AuthService {
     private shiftTimingService: ShiftTimingService,
   ) { }
 
-  async validatePhone(phone: string) {
-    const user = await this.usersService.findByPhone(phone);
-    if (!user) {
-      throw new UnauthorizedException('Phone number not found');
+  /**
+   * Compares a candidate password with the stored value.
+   * - bcrypt hash  -> bcrypt.compare
+   * - anything else -> legacy plaintext from before passwords were hashed (compared in constant time)
+   * Missing / non-string / empty candidates and accounts without a stored password never match.
+   */
+  private async matchesStoredPassword(
+    candidate: unknown,
+    stored: string | null | undefined,
+  ): Promise<{ matches: boolean; isLegacyPlaintext: boolean }> {
+    if (typeof candidate !== 'string' || candidate.length === 0 || !stored) {
+      return { matches: false, isLegacyPlaintext: false };
     }
-    return user;
+    if (BCRYPT_HASH.test(stored)) {
+      return { matches: await bcrypt.compare(candidate, stored), isLegacyPlaintext: false };
+    }
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(stored);
+    return { matches: a.length === b.length && timingSafeEqual(a, b), isLegacyPlaintext: true };
   }
 
-  async validatePassword(user: any, password: string) {
-    const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid password');
+  async validatePassword(user: { id: number; password?: string | null }, password: unknown) {
+    const { matches, isLegacyPlaintext } = await this.matchesStoredPassword(password, user.password);
+    if (!matches) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS);
+    }
+    if (isLegacyPlaintext) {
+      // Transparent migration: replace the plaintext value with a bcrypt hash after a successful login.
+      await this.usersService.updatePassword(
+        user.id,
+        await bcrypt.hash(password as string, PASSWORD_SALT_ROUNDS),
+      );
     }
     return true;
   }
 
   async validateUser(phone: string, password: string) {
-    const user = await this.validatePhone(phone);
-    // await this.validatePassword(user, password);
+    const user = typeof phone === 'string' ? await this.usersService.findByPhone(phone) : null;
+    if (!user) {
+      await bcrypt.compare(typeof password === 'string' ? password : '', DUMMY_HASH); // equalise timing
+      throw new UnauthorizedException(INVALID_CREDENTIALS);
+    }
 
+    await this.validatePassword(user, password);
+
+    if (user.isDeleted || !user.isActive) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS);
+    }
     return user;
   }
 
@@ -108,10 +146,10 @@ export class AuthService {
 
   async getHomePageDetails(userId: number, companyId: number): Promise<HomePageDetailsDto> {
     try {
-      const user = await this.usersService.findOne(userId);
-      const company = await this.companyService.findOne(companyId);
-
-      const [roles, departments, designations, leaveTypes, shiftTimings] = await Promise.all([
+      // All independent reads, fetched concurrently (a missing user still fails the whole call with 404).
+      const [user, company, roles, departments, designations, leaveTypes, shiftTimings] = await Promise.all([
+        this.usersService.findOne(userId, companyId),
+        this.companyService.findOne(companyId),
         this.roleService.findAll(),
         this.departmentService.findAll(companyId),
         this.designationService.findAll(companyId),
@@ -150,20 +188,23 @@ export class AuthService {
     if (!userId || !currentPassword || !newPassword) {
       throw new BadRequestException('User ID, current password, and new password are required');
     }
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 6) {
+      throw new BadRequestException('New password must be a string of at least 6 characters');
+    }
 
-    const user = await this.usersService.findOne(userId);
+    const user = await this.usersService.findOneWithPassword(userId);
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
     if (user.password) {
-      const isMatch = await bcrypt.compare(currentPassword, user.password).catch(() => false);
-      if (!isMatch && user.password !== currentPassword) {
+      const { matches } = await this.matchesStoredPassword(currentPassword, user.password);
+      if (!matches) {
         throw new BadRequestException('Current password does not match');
       }
     }
 
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const hashedPassword = await bcrypt.hash(newPassword, PASSWORD_SALT_ROUNDS);
     await this.usersService.updatePassword(userId, hashedPassword);
 
     return { message: 'Password reset successfully' };

@@ -1,11 +1,13 @@
-import { IsNumber, IsOptional, IsBoolean, IsDateString, IsString } from 'class-validator';
+import { IsNumber, IsOptional, IsBoolean } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
 
+/**
+ * The attendance day and the "in the office" result are decided by the server (company time zone + office location).
+ * Fields the client used to send for them (`attendance_date`, `is_punch_in_from_office`) are ignored.
+ */
 export class PunchInDto {
   @IsNumber()
   employee_id: number;
-
-  @IsDateString()
-  attendance_date: Date;
 
   @IsOptional()
   @IsNumber()
@@ -17,9 +19,16 @@ export class PunchInDto {
 
   @IsOptional()
   @IsBoolean()
-  is_punch_in_from_office?: boolean;
+  @ApiProperty({ required: false, description: 'True when the device reports a mock (fake) location' })
+  is_mock_location?: boolean;
 
   @IsOptional()
   @IsNumber()
   shift_id?: number;
+
+  /** @deprecated ignored: the server uses the company's calendar day. */
+  attendance_date?: string;
+
+  /** @deprecated ignored: the server compares the coordinates with the company's office. */
+  is_punch_in_from_office?: boolean;
 }

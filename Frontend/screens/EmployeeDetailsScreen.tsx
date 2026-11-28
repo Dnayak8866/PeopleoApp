@@ -6,11 +6,14 @@ import {
   Text,
   TouchableOpacity,
   View,
-  ActivityIndicator,
   Dimensions,
   Platform,
   Animated,
+  RefreshControl,
 } from 'react-native';
+import { Skeleton, SkeletonCard, SkeletonGroup, SkeletonList, SkeletonStatGrid } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 import { Avatar } from '@/components/Avatar';
 import { useAuth } from '@/context/AuthContext';
 import { useRouter } from 'expo-router';
@@ -61,15 +64,20 @@ export default function EmployeeDetailsScreen({ employeeId }: Props) {
   const [attendanceList, setAttendanceList] = useState<DailyAttendance[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const { userDetails } = useAuth();
-  
+
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
-  const loadData = useCallback(async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current profile on screen instead of replacing it with the skeleton.
+  const loadData = useCallback(async (isRefresh = false) => {
     if (!employeeId) return;
-    setLoading(true);
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setLoadError(false);
     try {
       const month = currentDate.getMonth() + 1;
       const year = currentDate.getFullYear();
@@ -85,9 +93,12 @@ export default function EmployeeDetailsScreen({ employeeId }: Props) {
       setStats(statsData);
       setAttendanceList(historyData || []);
     } catch (err) {
-      console.error('Failed to load employee details data:', err);
+      console.error('Failed to load employee details data:', err instanceof Error ? err.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh this profile');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [employeeId, currentDate]);
 
@@ -244,15 +255,32 @@ export default function EmployeeDetailsScreen({ employeeId }: Props) {
       </View>
 
       {loading && !employee ? (
-        <View style={styles.loaderWrapper}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Loading details...</Text>
-        </View>
+        <SkeletonGroup label="Loading employee profile" style={{ paddingHorizontal: 20 }}>
+          <View style={{ alignItems: 'center', marginTop: 8, marginBottom: 20 }}>
+            <Skeleton width={84} height={84} radius={28} />
+            <Skeleton width={160} height={18} style={{ marginTop: 14 }} />
+            <Skeleton width={110} height={13} style={{ marginTop: 8 }} />
+          </View>
+          <SkeletonStatGrid tiles={4} columns={2} />
+          <View style={{ marginTop: 16 }}>
+            <SkeletonCard lines={4} />
+          </View>
+        </SkeletonGroup>
+      ) : loadError && !employee ? (
+        <ErrorState onRetry={() => loadData()} title="Could not load this profile" />
       ) : (
         <ScrollView
           style={styles.container}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => loadData(true)}
+              tintColor={colors.primary}
+              colors={[colors.primary]}
+            />
+          }
         >
           {/* Welcome Card & Illustration */}
           <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -336,7 +364,7 @@ export default function EmployeeDetailsScreen({ employeeId }: Props) {
           {/* Attendance Section */}
           <Animated.View style={[styles.attendanceSection, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
             {loading ? (
-              <ActivityIndicator size="small" color={colors.primary} style={{ marginVertical: 30 }} />
+              <SkeletonList count={3} />
             ) : attendanceList.length === 0 ? (
               <View style={[styles.emptyState, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <CalendarDays size={32} color={colors.textMuted} style={{ marginBottom: 10 }} />

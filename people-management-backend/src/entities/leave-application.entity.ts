@@ -1,7 +1,9 @@
-import { Entity, PrimaryGeneratedColumn, Column, ManyToOne, JoinColumn } from 'typeorm';
+import { Entity, PrimaryGeneratedColumn, Column, ManyToOne, JoinColumn, Index } from 'typeorm';
 import { LeaveType } from './leave-type.entity';
 import { User } from './user.entity';
 
+@Index('ix_leaves_employee', ['employee_id'])
+@Index('ix_leaves_status', ['status'])
 @Entity('leave_applications')
 export class LeaveApplication {
   @PrimaryGeneratedColumn({ name: 'leave_id' })

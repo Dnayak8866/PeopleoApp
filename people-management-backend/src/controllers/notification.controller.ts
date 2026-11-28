@@ -1,34 +1,44 @@
-import { Controller, Get, Param, Patch, ParseIntPipe } from '@nestjs/common';
+import { Controller, Get, Param, ParseIntPipe, Patch, Query } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { NotificationService } from '../services/notification.service';
-import { ApiTags, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
+import { AuthUser } from '../auth/auth-user';
+import { CurrentUser } from '../auth/decorators';
+import { TenantAccessService } from '../auth/tenant-access.service';
 
+/** Notifications are private to their recipient: even administrators can only read their own. */
 @ApiTags('notifications')
+@ApiBearerAuth('access-token')
 @Controller('notifications')
 export class NotificationController {
-  constructor(private readonly notificationService: NotificationService) {}
+  constructor(
+    private readonly notificationService: NotificationService,
+    private readonly tenant: TenantAccessService,
+  ) {}
 
   @Get(':employeeId')
-  @ApiOperation({ summary: 'Get all notifications for an employee' })
+  @ApiOperation({ summary: 'Get your newest notifications (the id must be your own)' })
   @ApiParam({ name: 'employeeId', type: Number })
-  @ApiResponse({ status: 200, description: 'List of notifications returned.' })
-  async getNotifications(@Param('employeeId', ParseIntPipe) employeeId: number) {
-    return this.notificationService.findAllForUser(employeeId);
+  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'How many to return (default 100, max 500)' })
+  async getNotifications(
+    @CurrentUser() user: AuthUser,
+    @Param('employeeId', ParseIntPipe) employeeId: number,
+    @Query('limit', new ParseIntPipe({ optional: true })) limit?: number,
+  ) {
+    return this.notificationService.findAllForUser(this.tenant.self(user, employeeId), limit);
   }
 
   @Patch(':employeeId/read-all')
-  @ApiOperation({ summary: 'Mark all notifications as read for an employee' })
+  @ApiOperation({ summary: 'Mark all your notifications as read (the id must be your own)' })
   @ApiParam({ name: 'employeeId', type: Number })
-  @ApiResponse({ status: 200, description: 'All notifications marked as read.' })
-  async readAll(@Param('employeeId', ParseIntPipe) employeeId: number) {
-    await this.notificationService.markAllRead(employeeId);
+  async readAll(@CurrentUser() user: AuthUser, @Param('employeeId', ParseIntPipe) employeeId: number) {
+    await this.notificationService.markAllRead(this.tenant.self(user, employeeId));
     return { success: true };
   }
 
   @Patch(':id/read')
-  @ApiOperation({ summary: 'Mark a specific notification as read' })
+  @ApiOperation({ summary: 'Mark one of your notifications as read' })
   @ApiParam({ name: 'id', type: Number })
-  @ApiResponse({ status: 200, description: 'Notification marked as read.' })
-  async readNotification(@Param('id', ParseIntPipe) id: number) {
-    return this.notificationService.markRead(id);
+  async readNotification(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number) {
+    return this.notificationService.markRead(id, user.id);
   }
 }

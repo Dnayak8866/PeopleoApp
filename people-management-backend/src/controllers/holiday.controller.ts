@@ -1,69 +1,71 @@
-import { Controller, Get, Post, Body, Put, Param, Delete, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Put, Param, Delete, Query, ParseIntPipe } from '@nestjs/common';
 import { HolidayService } from '../services/holiday.service';
 import { HolidayDto } from '../dto/holiday.dto';
-import { ApiBody, ApiTags, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiBody, ApiTags, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { ADMIN_ROLE, AuthUser } from '../auth/auth-user';
+import { CurrentUser, Roles } from '../auth/decorators';
+import { TenantAccessService } from '../auth/tenant-access.service';
 
 @ApiTags('holidays')
 @Controller('holidays')
 @ApiBearerAuth('access-token')
 export class HolidayController {
-  constructor(private readonly holidayService: HolidayService) { }
+  constructor(
+    private readonly holidayService: HolidayService,
+    private readonly tenant: TenantAccessService,
+  ) {}
 
+  @Roles(ADMIN_ROLE)
   @Post()
+  @ApiOperation({ summary: 'Create a holiday in the caller\'s company (admin only)' })
   @ApiBody({ type: HolidayDto })
   @ApiResponse({ status: 201, description: 'Holiday created successfully.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  create(@Body() HolidayDto: HolidayDto) {
-    return this.holidayService.create(HolidayDto);
+  create(@CurrentUser() user: AuthUser, @Body() dto: HolidayDto) {
+    this.tenant.company(user, dto?.company_id);
+    return this.holidayService.create(user.companyId, dto);
   }
 
   @Get()
-  @ApiQuery({ name: 'companyId', type: Number, required: true, description: 'Company ID' })
-  @ApiResponse({ status: 200, description: 'List all holidays.' })
-  @ApiResponse({ status: 404, description: 'Holidays not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  findAll(@Query('companyId') companyId: string) {
-    return this.holidayService.findAll(+companyId);
+  @ApiOperation({ summary: 'List the caller\'s company holidays' })
+  @ApiQuery({ name: 'companyId', type: Number, required: false, description: 'Optional; must equal your own company' })
+  findAll(@CurrentUser() user: AuthUser, @Query('companyId') companyId?: string) {
+    return this.holidayService.findAll(this.tenant.company(user, companyId));
   }
 
   @Get('year/:year')
-  @ApiQuery({ name: 'companyId', type: Number, required: true, description: 'Company ID' })
-  @ApiParam({ name: 'year', type: Number, description: 'Year to filter holidays' })
-  @ApiResponse({ status: 200, description: 'List holidays for a specific year.' })
-  @ApiResponse({ status: 404, description: 'Holidays not found for the specified year.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
+  @ApiOperation({ summary: 'List the caller\'s company holidays for a year' })
+  @ApiParam({ name: 'year', type: Number, description: 'Year (e.g. 2026)' })
+  @ApiQuery({ name: 'companyId', type: Number, required: false, description: 'Optional; must equal your own company' })
   findByYear(
-    @Query('companyId') companyId: string,
-    @Param('year') year: string,
+    @CurrentUser() user: AuthUser,
+    @Param('year', ParseIntPipe) year: number,
+    @Query('companyId') companyId?: string,
   ) {
-    return this.holidayService.findByYear(+companyId, +year);
+    return this.holidayService.findByYear(this.tenant.company(user, companyId), year);
   }
 
   @Get(':id')
   @ApiParam({ name: 'id', type: Number, description: 'Holiday ID' })
-  @ApiResponse({ status: 200, description: 'Get holiday by ID.' })
-  @ApiResponse({ status: 404, description: 'Holiday not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  findOne(@Param('id') id: string) {
-    return this.holidayService.findOne(+id);
+  @ApiResponse({ status: 404, description: 'Holiday not found (or in another company).' })
+  findOne(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number) {
+    return this.holidayService.findOne(id, user.companyId);
   }
 
+  @Roles(ADMIN_ROLE)
   @Put(':id')
+  @ApiOperation({ summary: 'Update a holiday (admin only)' })
   @ApiParam({ name: 'id', type: Number, description: 'Holiday ID' })
   @ApiBody({ type: HolidayDto })
-  @ApiResponse({ status: 200, description: 'Holiday updated successfully.' })
-  @ApiResponse({ status: 404, description: 'Holiday not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  update(@Param('id') id: string, @Body() HolidayDto: HolidayDto) {
-    return this.holidayService.update(+id, HolidayDto);
+  update(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number, @Body() dto: HolidayDto) {
+    this.tenant.company(user, dto?.company_id);
+    return this.holidayService.update(id, user.companyId, dto);
   }
 
+  @Roles(ADMIN_ROLE)
   @Delete(':id')
+  @ApiOperation({ summary: 'Delete a holiday (admin only)' })
   @ApiParam({ name: 'id', type: Number, description: 'Holiday ID' })
-  @ApiResponse({ status: 200, description: 'Holiday deleted successfully.' })
-  @ApiResponse({ status: 404, description: 'Holiday not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  remove(@Param('id') id: string) {
-    return this.holidayService.remove(+id);
+  remove(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number) {
+    return this.holidayService.remove(id, user.companyId);
   }
 }

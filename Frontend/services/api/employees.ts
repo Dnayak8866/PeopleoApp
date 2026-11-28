@@ -27,8 +27,9 @@ export const createEmployee = async (employeeData: any) => {
     }
     const response = await api.post('/user', employeeData);
     return response.data;
-  } catch (error) {
-    console.error('Failed to create employee:', error);
+  } catch (error: any) {
+    // Never log the whole error: the axios error includes the request body, which contains the password.
+    console.error('Failed to create employee:', error?.response?.status ?? error?.message ?? 'unknown error');
     throw error;
   }
 };
