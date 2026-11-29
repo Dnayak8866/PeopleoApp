@@ -11,10 +11,8 @@ export const getLocalDateString = (date: Date = new Date()): string => {
 
 export const getTodaySessionStatus = async (employeeId: number): Promise<any> => {
     try {
-        const todayStr = getLocalDateString();
-        const response = await api.get(`/attendance/session-status/${employeeId}`, {
-            params: { date: todayStr }
-        });
+        // The server finds the open session itself (by state, so night shifts work); no date is sent.
+        const response = await api.get(`/attendance/session-status/${employeeId}`);
         return response.data;
     } catch (error) {
         console.error('Failed to get session status:', error);
@@ -54,16 +52,47 @@ const getLocationFast = async (): Promise<Location.LocationObject | null> => {
     }
 };
 
+/** True when the device says the position comes from a mock-location app (Android only reports this). */
+const isMocked = (location: Location.LocationObject | null): boolean => (location as any)?.mocked === true;
+
+export interface LocationStatus {
+    /** false: the company has not set an office location (or turned the check off), so nothing is shown or enforced. */
+    configured: boolean;
+    mode: 'off' | 'flag' | 'block';
+    /** null when it could not be decided. */
+    withinRange: boolean | null;
+    distanceMeters: number | null;
+    radiusMeters: number;
+    reason: 'ok' | 'not_configured' | 'no_location' | 'mock_location' | 'outside';
+}
+
+/**
+ * Asks the SERVER whether this device is inside the company's office area. The app only reports raw coordinates:
+ * the decision (and the office location itself) never lives on the device.
+ */
+export const getLocationStatus = async (): Promise<LocationStatus> => {
+    const location = await getLocationFast();
+    const response = await api.get('/attendance/location-check', {
+        params: {
+            latitude: location?.coords.latitude,
+            longitude: location?.coords.longitude,
+            mock: isMocked(location) ? 'true' : undefined,
+        },
+    });
+    return response.data;
+};
+
+// The server decides the attendance day (the company's time zone) and whether the punch counts as "in the office";
+// the app sends only who and where.
 export const punchIn = async (data: PunchInData): Promise<any> => {
     try {
         const location = await getLocationFast();
 
         const punchInPayload = {
             employee_id: data.employee_id,
-            attendance_date: getLocalDateString(data.attendance_date),
             punch_in_latitude: location?.coords.latitude ?? data.punch_in_latitude,
             punch_in_longitude: location?.coords.longitude ?? data.punch_in_longitude,
-            is_punch_in_from_office: data.is_punch_in_from_office ?? true,
+            is_mock_location: isMocked(location) || undefined,
             shift_id: data.shift_id,
         };
 
@@ -81,10 +110,9 @@ export const punchOut = async (data: PunchOutData): Promise<any> => {
 
         const punchOutPayload = {
             employee_id: data.employee_id,
-            attendance_date: getLocalDateString(data.attendance_date),
             punch_out_latitude: location?.coords.latitude ?? data.punch_out_latitude,
             punch_out_longitude: location?.coords.longitude ?? data.punch_out_longitude,
-            is_punch_out_from_office: data.is_punch_out_from_office ?? true,
+            is_mock_location: isMocked(location) || undefined,
         };
 
         const response = await api.post('/attendance/punch-out', punchOutPayload);

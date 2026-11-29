@@ -1,6 +1,8 @@
-import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, ManyToOne, JoinColumn } from 'typeorm';
+import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, ManyToOne, JoinColumn, Index } from 'typeorm';
 import { User } from './user.entity';
 
+// "my newest notifications" is read on every screen that shows the bell.
+@Index('ix_notifications_employee_created', ['employeeId', 'createdAt'])
 @Entity('notifications')
 export class Notification {
   @PrimaryGeneratedColumn()

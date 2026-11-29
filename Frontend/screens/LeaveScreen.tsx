@@ -7,13 +7,13 @@ import {
   Text,
   TouchableOpacity,
   View,
-  ActivityIndicator,
   Alert,
   Pressable,
   StyleSheet,
   Dimensions,
   Platform,
   Animated,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '@/context/AuthContext';
@@ -24,6 +24,9 @@ import { useMasterDataContext } from '@/context/MasterDataContext';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useTheme } from '@/context/ThemeContext';
+import { parseDateKey } from '@/utils/date';
+import { SkeletonList } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 
 const { width } = Dimensions.get('window');
 
@@ -40,6 +43,8 @@ export default function LeavesScreen() {
   const [selectedFilter, setSelectedFilter] = useState<string>('All');
   const [leaves, setLeaves] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [showFilterDropdown, setShowFilterDropdown] = useState(false);
   const { userId } = useAuth();
   const { leaveTypes } = useMasterDataContext();
@@ -53,16 +58,21 @@ export default function LeavesScreen() {
     }
   }, [userId]);
 
-  const fetchLeaves = async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current list on screen instead of replacing it with the skeleton.
+  const fetchLeaves = async (isRefresh = false) => {
     try {
-      setIsLoading(true);
+      if (isRefresh) setRefreshing(true);
+      else setIsLoading(true);
+      setLoadError(false);
       const data = await getEmployeeLeaves(userId!);
       setLeaves(data);
     } catch (error) {
-      console.error('Error fetching leaves:', error);
-      showErrorToast('Error', 'Failed to fetch leave applications');
+      console.error('Error fetching leaves:', error instanceof Error ? error.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh leave applications');
     } finally {
       setIsLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -110,7 +120,8 @@ export default function LeavesScreen() {
   };
 
   const getDisplayDate = (dateString: string) => {
-    const d = new Date(dateString);
+    // from_date / to_date are plain YYYY-MM-DD; new Date() would read them as UTC and can show the previous day.
+    const d = parseDateKey(dateString);
     return d.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -144,6 +155,14 @@ export default function LeavesScreen() {
         style={styles.container}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchLeaves(true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {/* Welcome Time Off Card & Illustration */}
         <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -230,13 +249,14 @@ export default function LeavesScreen() {
         <View style={styles.logsSection}>
           <Text style={[styles.logsSectionTitle, { color: colors.textPrimary }]}>My Applications</Text>
 
+          {/* The skeleton / error sit OUTSIDE the fading wrapper: its opacity is 0 until loading finishes. */}
+          {isLoading ? (
+            <SkeletonList variant="card" trailing count={3} />
+          ) : loadError && leaves.length === 0 ? (
+            <ErrorState onRetry={() => fetchLeaves()} title="Could not load your leave applications" />
+          ) : (
           <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
-            {isLoading ? (
-              <View style={styles.loaderWrapper}>
-                <ActivityIndicator size="large" color={colors.primary} />
-                <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Syncing records...</Text>
-              </View>
-            ) : filteredApplications.length === 0 ? (
+            {filteredApplications.length === 0 ? (
               <View style={[styles.emptyState, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <ClipboardList size={40} color={colors.textMuted} style={{ marginBottom: 12 }} />
                 <Text style={[styles.emptyText, { color: colors.textSecondary }]}>No leave applications found.</Text>
@@ -278,6 +298,7 @@ export default function LeavesScreen() {
               })
             )}
           </Animated.View>
+          )}
         </View>
       </ScrollView>
 

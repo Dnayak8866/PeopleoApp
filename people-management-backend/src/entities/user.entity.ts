@@ -6,9 +6,18 @@ import {
   JoinColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  Index,
+  ForeignKey,
 } from 'typeorm';
+import { Company } from './company.entity';
 import { Role } from './role.entity';
 
+// Every tenant query filters by company; login looks the user up by phone number.
+@Index('ix_employees_company', ['companyId'], { where: '"is_deleted" = false' })
+@Index('ix_employees_phone', ['phoneNumber'])
+// Codes and e-mail addresses are unique within a company (two companies may both have EMP001 and the same HR mailbox).
+@Index('ux_employees_company_code', ['companyId', 'employeeCode'], { unique: true })
+@Index('ux_employees_company_email', ['companyId', 'email'], { unique: true, where: '"is_deleted" = false AND "email" IS NOT NULL' })
 @Entity('employees')
 export class User {
   @PrimaryGeneratedColumn({ name: 'employee_id' })
@@ -17,13 +26,13 @@ export class User {
   @Column({ name: 'full_name', type: 'varchar', length: 255 })
   fullName: string;
 
-  @Column({ name: 'email', type: 'varchar', length: 255, unique: true, nullable: true })
+  @Column({ name: 'email', type: 'varchar', length: 255, nullable: true })
   email: string;
 
   @Column({ name: 'phone_number', type: 'varchar', length: 20, nullable: true })
   phoneNumber: string;
 
-  @Column({ name: 'employee_code', type: 'varchar', length: 100, unique: true, nullable: true })
+  @Column({ name: 'employee_code', type: 'varchar', length: 100, nullable: true })
   employeeCode: string;
 
   @Column({ name: 'joining_date', type: 'date', nullable: true })
@@ -35,6 +44,7 @@ export class User {
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 
+  @ForeignKey(() => Company)
   @Column({ name: 'company_id', type: 'int' })
   companyId: number;
 
@@ -51,7 +61,9 @@ export class User {
   @JoinColumn({ name: 'role_id' })
   role: Role;
 
-  @Column({ type: 'varchar', select: true, nullable: true }) // Exclude password from default queries
+  // `select: false` keeps the password out of every default query (and therefore out of API responses).
+  // Authentication loads it explicitly via UserService.findByPhone / findOneWithPassword.
+  @Column({ type: 'varchar', select: false, nullable: true })
   password: string;
 
   @Column({ name: 'is_deleted', type: 'boolean', default: false })

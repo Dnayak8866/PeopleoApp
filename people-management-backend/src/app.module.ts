@@ -1,4 +1,4 @@
-import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 
@@ -35,8 +35,12 @@ import { LeaveApplication } from './entities/leave-application.entity';
 import { Company } from './entities/company.entity';
 import { LeaveBalance } from './entities/leave-balance.entity';
 import { CompanyService } from './services/company.service';
+import { CompanyController } from './controllers/company.controller';
 
-import { AuthMiddleware } from './middlewares/auth/auth.middleware';
+import { APP_GUARD } from '@nestjs/core';
+import { JwtAuthGuard } from './auth/jwt-auth.guard';
+import { RolesGuard } from './auth/roles.guard';
+import { TenantAccessService } from './auth/tenant-access.service';
 import { JwtModule } from '@nestjs/jwt';
 import { AuthController } from './controllers/auth.controller';
 import { AuthService } from './services/auth.service';
@@ -74,6 +78,14 @@ import { NotificationController } from './controllers/notification.controller';
           autoLoadEntities: true,
           synchronize: true,
           ssl: isSSL ? { rejectUnauthorized: false } : false,
+          // Connection pool (node-postgres). The driver default is 10; raise it with DB_POOL_MAX (keep
+          // instances x pool below the database's max_connections). A request that cannot get a connection
+          // fails after 5 s instead of hanging forever.
+          extra: {
+            max: parseInt(configService.get<string>('DB_POOL_MAX') || '20', 10),
+            idleTimeoutMillis: 30_000,
+            connectionTimeoutMillis: 5_000,
+          },
         };
       },
       inject: [ConfigService],
@@ -81,21 +93,16 @@ import { NotificationController } from './controllers/notification.controller';
     TypeOrmModule.forFeature([User, Role, Company, LeaveType, ShiftTiming, Holiday, Department, Designation, Attendance, LeaveApplication, UserDetails, LeaveBalance, Notification]),
   ],
 
-  controllers: [UserController, AuthController, LeaveTypeController, ShiftTimingController, HolidayController, DepartmentController, DesignationController, AttendanceController, SalaryCountdownController, LeaveApplicationController, NotificationController],
-  providers: [UserService, AuthService, CompanyService, RoleService, LeaveTypeService, ShiftTimingService, HolidayService, DepartmentService, DesignationService, AttendanceService, SalaryCountdownService, LeaveApplicationService, NotificationService],
+  controllers: [UserController, AuthController, LeaveTypeController, ShiftTimingController, HolidayController, DepartmentController, DesignationController, AttendanceController, SalaryCountdownController, LeaveApplicationController, NotificationController, CompanyController],
+  providers: [
+    UserService, AuthService, CompanyService, RoleService, LeaveTypeService, ShiftTimingService, HolidayService,
+    DepartmentService, DesignationService, AttendanceService, SalaryCountdownService, LeaveApplicationService,
+    NotificationService, TenantAccessService,
+    // Every route is authenticated by default; opt out explicitly with @Public() (login and token refresh only).
+    // Order matters: authentication first (sets req.user), then @Roles checks.
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: RolesGuard },
+  ],
 
 })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer) {
-    consumer.apply(AuthMiddleware).forRoutes('user');
-    consumer.apply(AuthMiddleware).forRoutes('leave-types');
-    consumer.apply(AuthMiddleware).forRoutes('shift-timings');
-    consumer.apply(AuthMiddleware).forRoutes('holidays');
-    consumer.apply(AuthMiddleware).forRoutes('departments');
-    consumer.apply(AuthMiddleware).forRoutes('designations');
-    consumer.apply(AuthMiddleware).forRoutes('attendance');
-    consumer.apply(AuthMiddleware).forRoutes('salary-countdown');
-    consumer.apply(AuthMiddleware).forRoutes('leaves');
-    consumer.apply(AuthMiddleware).forRoutes('notifications');
-  }
-}
+export class AppModule {}

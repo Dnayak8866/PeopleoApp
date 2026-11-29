@@ -36,13 +36,17 @@ import { applyLeave, getLeaveBalances } from '@/services/api/leaves';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useTheme } from '@/context/ThemeContext';
+import { parseDateKey, toDateKey, todayKey } from '@/utils/date';
+import { SkeletonGroup, SkeletonStatGrid } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 
 const { width } = Dimensions.get('window');
 
 export default function ApplyLeaveFormScreen() {
   const { isDarkMode, colors } = useTheme();
-  const [startDate, setStartDate] = useState(new Date());
-  const [endDate, setEndDate] = useState(new Date());
+  // Dates are kept as local-midnight calendar days so formatting, comparison and display all agree.
+  const [startDate, setStartDate] = useState(() => parseDateKey(todayKey()));
+  const [endDate, setEndDate] = useState(() => parseDateKey(todayKey()));
   const [showCalendar, setShowCalendar] = useState(false);
   const [selectingDate, setSelectingDate] = useState<'start' | 'end'>('start');
   const [leaveType, setLeaveType] = useState('Casual Leave');
@@ -53,6 +57,7 @@ export default function ApplyLeaveFormScreen() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [leaveBalances, setLeaveBalances] = useState<any[]>([]);
   const [isLoadingBalances, setIsLoadingBalances] = useState(true);
+  const [balancesError, setBalancesError] = useState(false);
 
   const { userId, companyId, userDetails } = useAuth();
   const { leaveTypes } = useMasterDataContext();
@@ -95,21 +100,24 @@ export default function ApplyLeaveFormScreen() {
   const fetchBalances = async () => {
     try {
       setIsLoadingBalances(true);
+      setBalancesError(false);
       const data = await getLeaveBalances(userId!, companyId!);
       setLeaveBalances(data);
     } catch (error) {
-      console.error('Error fetching balances:', error);
+      console.error('Error fetching balances:', error instanceof Error ? error.message : 'unknown error');
+      setBalancesError(true);
     } finally {
       setIsLoadingBalances(false);
     }
   };
 
   const formatDate = (date: Date) => {
-    return date.toISOString().split('T')[0];
+    return toDateKey(date);
   };
 
   const handleDateSelect = (day: any) => {
-    const selectedDate = new Date(day.timestamp);
+    // `day.timestamp` is UTC midnight, which is the previous local day in zones behind UTC; use the date string.
+    const selectedDate = parseDateKey(day.dateString);
     if (selectingDate === 'start') {
       setStartDate(selectedDate);
       if (selectedDate > endDate) {
@@ -225,10 +233,11 @@ export default function ApplyLeaveFormScreen() {
           
           <View style={styles.balanceContainer}>
             {isLoadingBalances ? (
-              <View style={styles.balanceLoader}>
-                <ActivityIndicator size="small" color={colors.primary} />
-                <Text style={[styles.balanceLoaderText, { color: colors.textSecondary }]}>Fetching stats...</Text>
-              </View>
+              <SkeletonGroup label="Loading leave balances">
+                <SkeletonStatGrid tiles={4} columns={2} />
+              </SkeletonGroup>
+            ) : balancesError && leaveBalances.length === 0 ? (
+              <ErrorState onRetry={fetchBalances} title="Could not load your leave balance" />
             ) : leaveBalances.length === 0 ? (
               <View style={[styles.emptyBalancesCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <Text style={[styles.emptyBalancesText, { color: colors.textSecondary }]}>No leave types found.</Text>

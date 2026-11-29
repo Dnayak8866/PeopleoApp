@@ -20,8 +20,8 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Animated,
+  RefreshControl,
   Image,
   ScrollView,
   StyleSheet,
@@ -31,26 +31,35 @@ import {
   View,
   Dimensions,
   Platform,
+  type ScrollViewInstance,
 } from 'react-native';
 import { getAttendanceByDate } from '@/services/api/attendance';
 import { AttendanceEmployee } from '@/services/types/attendance';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { parseDateKey, toDateKey, todayKey } from '@/utils/date';
+import { SkeletonList } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 
 const { width } = Dimensions.get('window');
 
-type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Leave';
+type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Leave' | 'Holiday' | 'Weekly Off';
 
 const statusStyles: Record<AttendanceStatus, { background: string; color: string; dot: string }> = {
   Present: { background: '#ECFDF5', color: '#10B981', dot: '#10B981' },
   Absent: { background: '#FEF2F2', color: '#EF4444', dot: '#EF4444' },
   Late: { background: '#FFFBEB', color: '#F59E0B', dot: '#F59E0B' },
   Leave: { background: '#EFF6FF', color: '#3B82F6', dot: '#3B82F6' },
+  // A day off for everybody (the company's weekly off or a holiday): neutral, not "absent".
+  Holiday: { background: '#F5F3FF', color: '#8B5CF6', dot: '#8B5CF6' },
+  'Weekly Off': { background: '#F1F5F9', color: '#64748B', dot: '#94A3B8' },
 };
 
 import { useTheme } from '@/context/ThemeContext';
 
+// Local calendar day (toISOString() is UTC and shows "yesterday" in the early morning in zones ahead of UTC).
 function getToday() {
-  return new Date().toISOString().slice(0, 10);
+  return todayKey();
 }
 
 export default function AttendanceScreen() {
@@ -60,24 +69,33 @@ export default function AttendanceScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [employees, setEmployees] = useState<AttendanceEmployee[]>([]);
-  const [loading, setLoading] = useState(false);
-  
+  // Starts true so the first frame is a skeleton, not a flash of "No logs recorded for this date".
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+
   const { userDetails } = useAuth();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
   const fetchAttendance = useCallback(
-    async (date: string) => {
+    // `isRefresh` (pull-to-refresh) keeps the current list on screen instead of replacing it with the skeleton.
+    async (date: string, isRefresh = false) => {
       if (!userDetails?.companyId) return;
-      setLoading(true);
+      if (isRefresh) setRefreshing(true);
+      else setLoading(true);
+      setLoadError(false);
       try {
         const data = await getAttendanceByDate(date, userDetails.companyId);
         setEmployees(data);
       } catch (err) {
-        console.error('Failed to load attendance by date:', err);
+        console.error('Failed to load attendance by date:', err instanceof Error ? err.message : 'unknown error');
+        setLoadError(true);
+        if (isRefresh) showErrorToast('Error', 'Could not refresh attendance');
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
     [userDetails?.companyId]
@@ -105,7 +123,7 @@ export default function AttendanceScreen() {
   }, [selectedDate, employees]);
 
   const getDisplayDate = (dateString: string) => {
-    const date = new Date(dateString);
+    const date = parseDateKey(dateString);
     return date.toLocaleDateString('en-US', {
       weekday: 'long',
       year: 'numeric',
@@ -115,7 +133,7 @@ export default function AttendanceScreen() {
   };
 
   const getMonthDays = (dateString: string) => {
-    const date = new Date(dateString);
+    const date = parseDateKey(dateString);
     const year = date.getFullYear();
     const month = date.getMonth();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
@@ -123,9 +141,9 @@ export default function AttendanceScreen() {
   };
 
   const handleDateSelect = (day: number) => {
-    const date = new Date(selectedDate);
+    const date = parseDateKey(selectedDate);
     date.setDate(day);
-    setSelectedDate(date.toISOString().slice(0, 10));
+    setSelectedDate(toDateKey(date));
   };
 
   const filteredEmployees = useMemo(() => {
@@ -157,7 +175,7 @@ export default function AttendanceScreen() {
   }, [employees]);
 
   const scrollToSelectedDate = () => {
-    const selectedDay = new Date(selectedDate).getDate();
+    const selectedDay = parseDateKey(selectedDate).getDate();
     const daysInMonth = getMonthDays(selectedDate);
     const selectedIndex = daysInMonth.indexOf(selectedDay);
     if (selectedIndex !== -1) {
@@ -267,7 +285,19 @@ export default function AttendanceScreen() {
         />
       </View>
 
-      <ScrollView style={styles.container} showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        style={styles.container}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchAttendance(selectedDate, true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
+      >
         {/* Date Strips Panel */}
         <View style={[styles.dateSelectorCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
           <View style={styles.dateSelectorHeader}>
@@ -293,9 +323,9 @@ export default function AttendanceScreen() {
             contentContainerStyle={styles.dateStripsContent}
           >
             {getMonthDays(selectedDate).map(day => {
-              const date = new Date(selectedDate);
+              const date = parseDateKey(selectedDate);
               date.setDate(day);
-              const dateString = date.toISOString().slice(0, 10);
+              const dateString = toDateKey(date);
               const isToday = dateString === getToday();
               const isSelected = dateString === selectedDate;
 
@@ -324,12 +354,12 @@ export default function AttendanceScreen() {
 
         {showDatePicker && (
           <DateTimePicker
-            value={new Date(selectedDate)}
+            value={parseDateKey(selectedDate)}
             mode="date"
             display="default"
             onChange={(event, date) => {
               setShowDatePicker(false);
-              if (date) setSelectedDate(date.toISOString().slice(0, 10));
+              if (date) setSelectedDate(toDateKey(date));
             }}
             maximumDate={new Date()}
           />
@@ -383,13 +413,14 @@ export default function AttendanceScreen() {
         <View style={styles.logsSection}>
           <Text style={[styles.logsSectionTitle, { color: colors.textPrimary }]}>Employee Check-in Logs</Text>
           
+          {/* The skeleton / error sit OUTSIDE the fading wrapper: its opacity is 0 until loading finishes. */}
+          {loading ? (
+            <SkeletonList count={5} trailing />
+          ) : loadError && employees.length === 0 ? (
+            <ErrorState onRetry={() => fetchAttendance(selectedDate)} title="Could not load attendance" />
+          ) : (
           <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
-            {loading ? (
-              <View style={styles.loaderWrapper}>
-                <ActivityIndicator size="large" color={colors.primary} />
-                <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Syncing records...</Text>
-              </View>
-            ) : filteredEmployees.length === 0 ? (
+            {filteredEmployees.length === 0 ? (
               <View style={[styles.emptyLogsCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <Text style={[styles.emptyLogsText, { color: colors.textSecondary }]}>
                   {searchQuery ? 'No match found for this criteria.' : 'No logs recorded for this date.'}
@@ -399,6 +430,7 @@ export default function AttendanceScreen() {
               filteredEmployees.map(renderEmployeeCard)
             )}
           </Animated.View>
+          )}
         </View>
       </ScrollView>
     </SafeAreaView>

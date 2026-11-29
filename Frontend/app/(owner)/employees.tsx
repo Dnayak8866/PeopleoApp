@@ -31,6 +31,7 @@ import {
   View,
   Dimensions,
   Platform,
+  RefreshControl,
 } from 'react-native';
 import { getEmployees, deleteEmployee } from '../../services/api/employees';
 import { getPositionNameById } from '@/utils/utils';
@@ -40,6 +41,8 @@ import { showSuccessToast, showErrorToast } from '@/services/toast';
 import * as Linking from 'expo-linking';
 import { useTheme } from '@/context/ThemeContext';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { Skeleton } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 
 const { width } = Dimensions.get('window');
 
@@ -54,50 +57,26 @@ interface Employee {
   backgroundColor?: string;
 }
 
+// Built from the shared <Skeleton> (one synchronized pulse for every block, honours "Reduce Motion").
+// The previous private version ran a separate animation loop per block that was never stopped.
 const SkeletonItem = () => {
-  const animatedValue = useRef(new Animated.Value(0)).current;
-  const { isDarkMode, colors } = useTheme();
-
-  useEffect(() => {
-    const startAnimation = () => {
-      Animated.sequence([
-        Animated.timing(animatedValue, {
-          toValue: 1,
-          duration: 800,
-          useNativeDriver: true,
-        }),
-        Animated.timing(animatedValue, {
-          toValue: 0,
-          duration: 800,
-          useNativeDriver: true,
-        }),
-      ]).start(() => startAnimation());
-    };
-
-    startAnimation();
-  }, []);
-
-  const opacity = animatedValue.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.3, 0.7],
-  });
-
-  const skeletonFill = isDarkMode ? '#1E293B' : '#E5E7EB';
-
+  const { colors } = useTheme();
   return (
-    <View style={[styles.employeeCard, { backgroundColor: colors.card, borderColor: colors.border, flexDirection: 'column', alignItems: 'stretch', padding: 16 }]}>
+    <View
+      style={[styles.employeeCard, { backgroundColor: colors.card, borderColor: colors.border, flexDirection: 'column', alignItems: 'stretch', padding: 16 }]}
+    >
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <Animated.View style={[styles.skeletonCheckbox, { backgroundColor: skeletonFill, opacity }]} />
-        <Animated.View style={[styles.skeletonAvatar, { backgroundColor: skeletonFill, opacity }]} />
+        <Skeleton width={18} height={18} radius={5} />
+        <Skeleton width={44} height={44} radius={14} style={{ marginLeft: 12 }} />
         <View style={styles.employeeInfo}>
-          <Animated.View style={[styles.skeletonName, { backgroundColor: skeletonFill, opacity }]} />
-          <Animated.View style={[styles.skeletonPosition, { backgroundColor: skeletonFill, opacity }]} />
+          <Skeleton width="75%" height={14} style={{ marginBottom: 6 }} />
+          <Skeleton width="50%" height={12} />
         </View>
       </View>
       <View style={[styles.divider, { backgroundColor: colors.border }]} />
       <View style={[styles.actionButtons, { justifyContent: 'space-between', marginTop: 12, paddingHorizontal: 4 }]}>
         {[...Array(5)].map((_, index) => (
-          <Animated.View key={index} style={[styles.skeletonActionButton, { backgroundColor: skeletonFill, opacity }]} />
+          <Skeleton key={index} width={28} height={28} radius={8} />
         ))}
       </View>
     </View>
@@ -110,6 +89,8 @@ export default function EmployeesScreen() {
   const [selectAll, setSelectAll] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const router = useRouter();
   const { isDarkMode, colors } = useTheme();
   const { userDetails } = useAuth();
@@ -118,28 +99,37 @@ export default function EmployeesScreen() {
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(20)).current;
 
+  // `isRefresh` (pull-to-refresh) keeps the current list on screen instead of replacing it with the skeleton.
+  const loadEmployees = React.useCallback(async (isRefresh = false, isActive: () => boolean = () => true) => {
+    if (isRefresh) setRefreshing(true);
+    else setIsLoading(true);
+    setLoadError(false);
+    try {
+      const data = await getEmployees();
+      if (isActive()) setEmployees(Array.isArray(data) ? data : []);
+    } catch (error) {
+      console.error('Failed to load employees:', error instanceof Error ? error.message : 'unknown error');
+      if (isActive()) {
+        // Keep whatever is already on screen; only show the error state when there is nothing to show.
+        setLoadError(true);
+        if (isRefresh) showErrorToast('Error', 'Could not refresh employees');
+      }
+    } finally {
+      if (isActive()) {
+        setIsLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
   useFocusEffect(
     React.useCallback(() => {
-      let isActive = true;
-      setIsLoading(true);
-      getEmployees()
-        .then((data) => {
-          if (isActive && Array.isArray(data)) {
-            setEmployees(data);
-          } else if (isActive) {
-            setEmployees([]);
-          }
-        })
-        .catch((error) => {
-          setEmployees([]);
-        })
-        .finally(() => {
-          if (isActive) setIsLoading(false);
-        });
+      let active = true;
+      loadEmployees(false, () => active);
       return () => {
-        isActive = false;
+        active = false;
       };
-    }, [])
+    }, [loadEmployees])
   );
 
   useEffect(() => {
@@ -247,14 +237,18 @@ export default function EmployeesScreen() {
       return (
         <View style={styles.listPadding}>
           <View style={styles.skeletonSelectAllRow}>
-            <View style={styles.skeletonCheckbox} />
-            <View style={styles.skeletonSelectAllText} />
+            <Skeleton width={18} height={18} radius={5} />
+            <Skeleton width={100} height={14} radius={4} style={{ marginLeft: 12 }} />
           </View>
           {[...Array(4)].map((_, index) => (
             <SkeletonItem key={index} />
           ))}
         </View>
       );
+    }
+
+    if (loadError && employees.length === 0) {
+      return <ErrorState onRetry={() => loadEmployees()} title="Could not load employees" />;
     }
 
     if (filteredEmployees.length === 0) {
@@ -459,6 +453,14 @@ export default function EmployeesScreen() {
           style={styles.scrollView}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => loadEmployees(true)}
+              tintColor={colors.primary}
+              colors={[colors.primary]}
+            />
+          }
         >
           {renderEmployeeList()}
         </ScrollView>

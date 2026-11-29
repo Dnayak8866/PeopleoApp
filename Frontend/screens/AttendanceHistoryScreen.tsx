@@ -5,11 +5,14 @@ import {
     ScrollView,
     TouchableOpacity,
     StyleSheet,
-    ActivityIndicator,
     Dimensions,
     Platform,
     Animated,
+    RefreshControl,
 } from 'react-native';
+import { SkeletonList } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { ChevronLeft, ChevronRight, CalendarDays, Clock, CheckCircle2, AlertCircle, Compass } from 'lucide-react-native';
@@ -58,14 +61,24 @@ export default function AttendanceHistoryScreen() {
         lateDays: number;
         totalHours: number;
     }>({ presentDays: 0, lateDays: 0, totalHours: 0 });
-    const [isLoading, setIsLoading] = useState(false);
+    // Starts true so the first frame is a skeleton, not a flash of "No attendance records".
+    const [isLoading, setIsLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    const [loadError, setLoadError] = useState(false);
+    const loadedKey = useRef<string | null>(null);
 
     const fadeAnim = useRef(new Animated.Value(0)).current;
     const slideAnim = useRef(new Animated.Value(15)).current;
 
-    const fetchData = useCallback(async () => {
+    // Shows the skeleton only when there is nothing for this month on screen yet. Coming back to the screen (focus)
+    // or pulling to refresh re-fetches quietly and keeps the current data visible.
+    const fetchData = useCallback(async (isRefresh = false) => {
         if (!userDetails?.id) return;
-        setIsLoading(true);
+        const key = `${userDetails.id}-${month}-${year}`;
+        const quiet = isRefresh || loadedKey.current === key;
+        if (isRefresh) setRefreshing(true);
+        else if (!quiet) setIsLoading(true);
+        setLoadError(false);
         try {
             const [history, employeeStats] = await Promise.all([
                 getEmployeeAttendanceHistory(userDetails.id, month + 1, year),
@@ -91,10 +104,14 @@ export default function AttendanceHistoryScreen() {
                 lateDays: late,
                 totalHours: Math.round(totalMins / 60),
             });
+            loadedKey.current = key;
         } catch (e) {
-            console.error('Failed to load attendance data:', e);
+            console.error('Failed to load attendance data:', e instanceof Error ? e.message : 'unknown error');
+            setLoadError(true);
+            if (isRefresh) showErrorToast('Error', 'Could not refresh attendance');
         } finally {
             setIsLoading(false);
+            setRefreshing(false);
         }
     }, [userDetails?.id, month, year]);
 
@@ -204,6 +221,14 @@ export default function AttendanceHistoryScreen() {
                 style={styles.container}
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={styles.scrollContent}
+                refreshControl={
+                    <RefreshControl
+                        refreshing={refreshing}
+                        onRefresh={() => fetchData(true)}
+                        tintColor={colors.primary}
+                        colors={[colors.primary]}
+                    />
+                }
             >
                 {/* Stats Summary Welcome Card */}
                 <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -223,21 +248,21 @@ export default function AttendanceHistoryScreen() {
                             <View style={[styles.miniStatsGrid, { backgroundColor: isDarkMode ? '#0F172A' : '#FFFFFF', borderWidth: 1, borderColor: colors.border }]}>
                                 <View style={styles.miniStatItem}>
                                     <Text style={[styles.miniStatValue, { color: '#10b981' }]}>
-                                        {String(stats.presentDays).padStart(2, '0')}
+                                        {isLoading ? '--' : String(stats.presentDays).padStart(2, '0')}
                                     </Text>
                                     <Text style={[styles.miniStatLabel, { color: colors.textSecondary }]}>Present</Text>
                                 </View>
                                 <View style={[styles.miniStatDivider, { backgroundColor: colors.border }]} />
                                 <View style={styles.miniStatItem}>
                                     <Text style={[styles.miniStatValue, { color: '#f59e0b' }]}>
-                                        {String(stats.lateDays).padStart(2, '0')}
+                                        {isLoading ? '--' : String(stats.lateDays).padStart(2, '0')}
                                     </Text>
                                     <Text style={[styles.miniStatLabel, { color: colors.textSecondary }]}>Late</Text>
                                 </View>
                                 <View style={[styles.miniStatDivider, { backgroundColor: colors.border }]} />
                                 <View style={styles.miniStatItem}>
                                     <Text style={[styles.miniStatValue, { color: colors.primary }]}>
-                                        {stats.totalHours}h
+                                        {isLoading ? '--' : `${stats.totalHours}h`}
                                     </Text>
                                     <Text style={[styles.miniStatLabel, { color: colors.textSecondary }]}>Worked</Text>
                                 </View>
@@ -373,13 +398,14 @@ export default function AttendanceHistoryScreen() {
                     <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>Monthly History Log</Text>
                 </View>
 
+                {/* The skeleton / error sit OUTSIDE the fading wrapper: its opacity is 0 until loading finishes. */}
+                {isLoading ? (
+                    <SkeletonList count={5} />
+                ) : loadError && logs.length === 0 ? (
+                    <ErrorState onRetry={() => fetchData()} title="Could not load attendance" />
+                ) : (
                 <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
-                    {isLoading ? (
-                        <View style={styles.loaderWrapper}>
-                            <ActivityIndicator size="large" color={colors.primary} />
-                            <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Syncing logs...</Text>
-                        </View>
-                    ) : logs.length === 0 ? (
+                    {logs.length === 0 ? (
                         <View style={[styles.emptyState, { backgroundColor: colors.card, borderColor: colors.border }]}>
                             <Text style={[styles.emptyText, { color: colors.textSecondary }]}>No attendance records for this month.</Text>
                         </View>
@@ -425,6 +451,7 @@ export default function AttendanceHistoryScreen() {
                         })
                     )}
                 </Animated.View>
+                )}
 
                 <View style={{ height: 30 }} />
             </ScrollView>

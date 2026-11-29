@@ -4,10 +4,14 @@ import {
     Column,
     ManyToOne,
     JoinColumn,
+    Index,
 } from 'typeorm';
 import { User } from './user.entity';
 import { LeaveType } from './leave-type.entity';
 
+@Index('ix_leave_balances_employee_year', ['employee_id', 'year'])
+// One balance row per employee, leave type and year.
+@Index('ux_leave_balances_employee_type_year', ['employee_id', 'leave_type_id', 'year'], { unique: true })
 @Entity('leave_balances')
 export class LeaveBalance {
     @PrimaryGeneratedColumn({ name: 'balance_id' })
