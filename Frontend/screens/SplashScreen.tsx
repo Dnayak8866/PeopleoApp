@@ -86,7 +86,7 @@ const SplashScreen = ({ onAnimationComplete }: SplashScreenProps) => {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#0B0F19" />
+      <StatusBar barStyle="light-content" />
       
       <LinearGradient
         colors={['#0B0F19', '#1E1B4B', '#0F172A']}

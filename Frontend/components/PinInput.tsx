@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { StyleSheet, TextInput, View } from 'react-native';
+import { StyleSheet, TextInput, View, type TextInputInstance } from 'react-native';
 
 interface PinInputProps {
   length?: number; // default 6
@@ -16,7 +16,7 @@ const PinInput: React.FC<PinInputProps> = ({
 }) => {
   const [values, setValues] = useState<string[]>(Array(length).fill(''));
   const [activeIndex, setActiveIndex] = useState(0);
-  const inputs = useRef<Array<TextInput | null>>([]);
+  const inputs = useRef<Array<TextInputInstance | null>>([]);
 
   const handleChange = (text: string, idx: number) => {
     if (/^\d?$/.test(text)) {

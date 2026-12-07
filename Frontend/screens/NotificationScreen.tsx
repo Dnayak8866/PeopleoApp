@@ -5,11 +5,11 @@ import {
   Text,
   TouchableOpacity,
   View,
-  ActivityIndicator,
   Alert,
   Dimensions,
   Platform,
   Animated,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '@/constants/Colors';
@@ -21,6 +21,8 @@ import NotificationIllustration from '@/components/illustrations/NotificationIll
 import { getNotifications, markAllNotificationsAsRead, markNotificationAsRead, NotificationItem } from '@/services/api/notifications';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
+import { SkeletonList } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
 
 const { width } = Dimensions.get('window');
 
@@ -66,21 +68,28 @@ export default function NotificationScreen() {
   const { userDetails } = useAuth();
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
-  const fetchNotifications = useCallback(async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current list on screen instead of replacing it with the skeleton.
+  const fetchNotifications = useCallback(async (isRefresh = false) => {
     if (!userDetails?.id) return;
     try {
-      setLoading(true);
+      if (isRefresh) setRefreshing(true);
+      else setLoading(true);
+      setLoadError(false);
       const data = await getNotifications(userDetails.id);
       setNotifications(data || []);
     } catch (error) {
-      console.error('Failed to load notifications:', error);
-      showErrorToast('Error', 'Failed to load notifications');
+      console.error('Failed to load notifications:', error instanceof Error ? error.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh notifications');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [userDetails?.id]);
 
@@ -179,16 +188,18 @@ export default function NotificationScreen() {
         </View>
       </View>
 
-      {loading ? (
-        <View style={styles.loaderWrapper}>
-          <ActivityIndicator size="large" color="#6366f1" />
-          <Text style={styles.loaderText}>Syncing updates...</Text>
-        </View>
-      ) : (
-        <ScrollView
+      <ScrollView
           style={styles.container}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => fetchNotifications(true)}
+              tintColor={colors.primary}
+              colors={[colors.primary]}
+            />
+          }
         >
           {/* Welcome Card & Illustration */}
           <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -211,6 +222,13 @@ export default function NotificationScreen() {
             </LinearGradient>
           </View>
 
+          {loading ? (
+            <View style={{ marginTop: 8 }}>
+              <SkeletonList count={5} />
+            </View>
+          ) : loadError && notifications.length === 0 ? (
+            <ErrorState onRetry={() => fetchNotifications()} title="Could not load notifications" />
+          ) : (
           <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
             {unread.length > 0 && (
               <>
@@ -242,8 +260,8 @@ export default function NotificationScreen() {
               read.map(renderCard)
             )}
           </Animated.View>
+          )}
         </ScrollView>
-      )}
     </SafeAreaView>
   );
 }

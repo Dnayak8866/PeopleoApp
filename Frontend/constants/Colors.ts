@@ -31,6 +31,7 @@ export const Colors = {
     statusWarningText: '#F59E0B',
     statusDangerBg: '#FEF2F2',
     statusDangerText: '#EF4444',
+    skeleton: '#E5E7EB',
   },
   dark: {
     text: '#ECEDEE',
@@ -57,6 +58,7 @@ export const Colors = {
     statusWarningText: '#FBBF24',
     statusDangerBg: '#7F1D1D',
     statusDangerText: '#F87171',
+    skeleton: '#1E293B',
   },
   primary: '#6366F1',
   primaryLight: '#EEF2FF',

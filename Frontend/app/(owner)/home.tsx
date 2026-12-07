@@ -20,10 +20,10 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState, useRef } from 'react';
 import {
-  ActivityIndicator,
   Animated,
   Dimensions,
   Platform,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -37,20 +37,25 @@ import { DailySummary } from '@/services/types/attendance';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useTheme } from '@/context/ThemeContext';
 import { LinearGradient } from 'expo-linear-gradient';
+import { parseDateKey, toDateKey, todayKey } from '@/utils/date';
+import { Skeleton, SkeletonGroup } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 
 const { width } = Dimensions.get('window');
 
 export default function HomePage() {
   const { isDarkMode, colors } = useTheme();
-  const getToday = () => {
-    const d = new Date();
-    return d.toISOString().slice(0, 10);
-  };
+  // Local calendar day (toISOString() is UTC and shows "yesterday" in the early morning in zones ahead of UTC).
+  const getToday = () => todayKey();
 
   const [selectedDate, setSelectedDate] = useState(getToday());
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [summary, setSummary] = useState<DailySummary | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Starts true so the first frame is a skeleton, not an empty donut with "Absent 0 / Present 0".
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
 
   const { logout, userDetails } = useAuth();
@@ -60,9 +65,12 @@ export default function HomePage() {
   const slideAnim = useRef(new Animated.Value(20)).current;
 
   const fetchSummary = useCallback(
-    async (date: string) => {
+    // `isRefresh` (pull-to-refresh) keeps the current numbers on screen instead of replacing them with the skeleton.
+    async (date: string, isRefresh = false) => {
       if (!userDetails?.companyId) return;
-      setLoading(true);
+      if (isRefresh) setRefreshing(true);
+      else setLoading(true);
+      setLoadError(false);
       try {
         const [summaryData, pendingData] = await Promise.all([
           getDailyAttendanceSummary(date, userDetails.companyId),
@@ -71,9 +79,12 @@ export default function HomePage() {
         setSummary(summaryData);
         setPendingCount(pendingData.count);
       } catch (err) {
-        console.error('Failed to load owner home data:', err);
+        console.error('Failed to load owner home data:', err instanceof Error ? err.message : 'unknown error');
+        setLoadError(true);
+        if (isRefresh) showErrorToast('Error', 'Could not refresh the dashboard');
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
     [userDetails?.companyId]
@@ -102,7 +113,7 @@ export default function HomePage() {
   }, [selectedDate]);
 
   const getDisplayDate = (dateString: string) => {
-    const date = new Date(dateString);
+    const date = parseDateKey(dateString);
     return date.toLocaleDateString('en-US', {
       weekday: 'short',
       month: 'short',
@@ -201,6 +212,14 @@ export default function HomePage() {
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchSummary(selectedDate, true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {/* Welcome Section with Illustration */}
         <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -240,13 +259,13 @@ export default function HomePage() {
 
         {showDatePicker && (
           <DateTimePicker
-            value={new Date(selectedDate)}
+            value={parseDateKey(selectedDate)}
             mode="date"
             display="default"
             onChange={(event, date) => {
               setShowDatePicker(false);
               if (date) {
-                setSelectedDate(date.toISOString().slice(0, 10));
+                setSelectedDate(toDateKey(date));
               }
             }}
           />
@@ -267,10 +286,21 @@ export default function HomePage() {
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Today's Snapshot</Text>
 
           {loading ? (
-            <View style={styles.loaderContainer}>
-              <ActivityIndicator size="large" color={colors.primary} />
-              <Text style={[styles.loaderText, { color: colors.textSecondary }]}>Syncing records...</Text>
-            </View>
+            <SkeletonGroup label="Loading today's snapshot" style={styles.loaderContainer}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 20 }}>
+                <Skeleton width={150} height={150} radius={75} />
+                <View style={{ flex: 1 }}>
+                  {[0, 1, 2, 3].map((i) => (
+                    <View key={i} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: i ? 14 : 0 }}>
+                      <Skeleton width="55%" height={14} />
+                      <Skeleton width={22} height={14} />
+                    </View>
+                  ))}
+                </View>
+              </View>
+            </SkeletonGroup>
+          ) : loadError && !summary ? (
+            <ErrorState onRetry={() => fetchSummary(selectedDate)} title="Could not load today's snapshot" />
           ) : (
             <View style={styles.dashboardBody}>
               {/* Donut Chart Container */}

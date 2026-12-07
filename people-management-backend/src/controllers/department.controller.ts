@@ -1,56 +1,59 @@
-import { Controller, Get, Post, Body, Put, Param, Delete, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Put, Param, Delete, Query, ParseIntPipe } from '@nestjs/common';
 import { DepartmentService } from '../services/department.service';
 import { DepartmentDto } from '../dto/department.dto';
-import { ApiBody, ApiTags, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiBody, ApiTags, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { ADMIN_ROLE, AuthUser } from '../auth/auth-user';
+import { CurrentUser, Roles } from '../auth/decorators';
+import { TenantAccessService } from '../auth/tenant-access.service';
 
 @ApiTags('departments')
 @Controller('departments')
 @ApiBearerAuth('access-token')
 export class DepartmentController {
-  constructor(private readonly departmentService: DepartmentService) {}
+  constructor(
+    private readonly departmentService: DepartmentService,
+    private readonly tenant: TenantAccessService,
+  ) {}
 
+  @Roles(ADMIN_ROLE)
   @Post()
+  @ApiOperation({ summary: 'Create a department in the caller\'s company (admin only)' })
   @ApiBody({ type: DepartmentDto })
   @ApiResponse({ status: 201, description: 'Department created successfully.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  create(@Body() DepartmentDto: DepartmentDto) {
-    return this.departmentService.create(DepartmentDto);
+  create(@CurrentUser() user: AuthUser, @Body() dto: DepartmentDto) {
+    this.tenant.company(user, dto?.company_id);
+    return this.departmentService.create(user.companyId, dto);
   }
 
   @Get()
-  @ApiQuery({ name: 'companyId', type: Number, required: true, description: 'Company ID' })
-  @ApiResponse({ status: 200, description: 'List all departments.' })
-  @ApiResponse({ status: 404, description: 'Departments not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  findAll(@Query('companyId') companyId: string) {
-    return this.departmentService.findAll(+companyId);
+  @ApiOperation({ summary: 'List the caller\'s company departments' })
+  @ApiQuery({ name: 'companyId', type: Number, required: false, description: 'Optional; must equal your own company' })
+  findAll(@CurrentUser() user: AuthUser, @Query('companyId') companyId?: string) {
+    return this.departmentService.findAll(this.tenant.company(user, companyId));
   }
 
   @Get(':id')
   @ApiParam({ name: 'id', type: Number, description: 'Department ID' })
-  @ApiResponse({ status: 200, description: 'Get department by ID.' })
-  @ApiResponse({ status: 404, description: 'Department not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  findOne(@Param('id') id: string) {
-    return this.departmentService.findOne(+id);
+  @ApiResponse({ status: 404, description: 'Department not found (or in another company).' })
+  findOne(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number) {
+    return this.departmentService.findOne(id, user.companyId);
   }
 
+  @Roles(ADMIN_ROLE)
   @Put(':id')
+  @ApiOperation({ summary: 'Update a department (admin only)' })
   @ApiParam({ name: 'id', type: Number, description: 'Department ID' })
   @ApiBody({ type: DepartmentDto })
-  @ApiResponse({ status: 200, description: 'Department updated successfully.' })
-  @ApiResponse({ status: 404, description: 'Department not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  update(@Param('id') id: string, @Body() DepartmentDto: DepartmentDto) {
-    return this.departmentService.update(+id, DepartmentDto);
+  update(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number, @Body() dto: DepartmentDto) {
+    this.tenant.company(user, dto?.company_id);
+    return this.departmentService.update(id, user.companyId, dto);
   }
 
+  @Roles(ADMIN_ROLE)
   @Delete(':id')
+  @ApiOperation({ summary: 'Delete a department (admin only)' })
   @ApiParam({ name: 'id', type: Number, description: 'Department ID' })
-  @ApiResponse({ status: 200, description: 'Department deleted successfully.' })
-  @ApiResponse({ status: 404, description: 'Department not found.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  remove(@Param('id') id: string) {
-    return this.departmentService.remove(+id);
+  remove(@CurrentUser() user: AuthUser, @Param('id', ParseIntPipe) id: number) {
+    return this.departmentService.remove(id, user.companyId);
   }
 }

@@ -1,6 +1,6 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { Bell, LocateFixed, LogOut, MapPin, Hand, ShieldAlert, Award, Clock, CalendarX } from 'lucide-react-native';
+import { Bell, LocateFixed, LogOut, MapPin, Hand, ShieldAlert, ShieldCheck, Award, Clock, CalendarX } from 'lucide-react-native';
 import React, { useRef, useState, useCallback } from 'react';
 import {
   Animated,
@@ -18,7 +18,7 @@ import { useAuth } from '@/context/AuthContext';
 import { showSuccessToast, showErrorToast } from '@/services/toast';
 import { Avatar } from '@/components/Avatar';
 import { useMasterDataContext } from '@/context/MasterDataContext';
-import { punchIn, punchOut, getTodaySessionStatus, getEmployeeAttendancePercentage } from '@/services/api/attendance';
+import { punchIn, punchOut, getTodaySessionStatus, getEmployeeAttendancePercentage, getLocationStatus, LocationStatus } from '@/services/api/attendance';
 import { getEmployeeLeavesCount } from '@/services/api/leaves';
 import { getSalaryCountdown } from '@/services/api/salary';
 import { StatusBar } from 'expo-status-bar';
@@ -43,6 +43,8 @@ export default function HomeScreen() {
   const [attendancePercent, setAttendancePercent] = useState<string>('--');
   const [leavesTaken, setLeavesTaken] = useState<string>('--');
   const [salaryDays, setSalaryDays] = useState<string>('--');
+  // Where the server says this device is relative to the company's office (null until known / when not applicable).
+  const [locationStatus, setLocationStatus] = useState<LocationStatus | null>(null);
 
   const now = new Date();
   const timeString = now.toLocaleTimeString('en-US', {
@@ -67,28 +69,29 @@ export default function HomeScreen() {
 
   const fetchStats = async () => {
     if (!userDetails?.id) return;
-    try {
-      const now = new Date();
+    const now = new Date();
 
+    // The three stats are independent, so fetch them concurrently (one round trip of waiting instead of three in a
+    // row) and let each tile fill in as soon as its own request succeeds. A tile whose request fails keeps its "--".
+    const [attendance, leaves, salary, location] = await Promise.allSettled([
       // 1. Attendance % for current month
-      const attData = await getEmployeeAttendancePercentage(
-        userDetails.id,
-        now.getMonth() + 1,
-        now.getFullYear(),
-        userDetails.companyId
-      );
-      setAttendancePercent(`${Math.round(attData.percentage)}%`);
-
+      getEmployeeAttendancePercentage(userDetails.id, now.getMonth() + 1, now.getFullYear(), userDetails.companyId),
       // 2. Leave count
-      const leaveData = await getEmployeeLeavesCount(userDetails.id);
-      setLeavesTaken(String(leaveData.total_leaves_taken).padStart(2, '0'));
+      getEmployeeLeavesCount(userDetails.id),
+      // 3. Salary countdown (the pay day is a company setting; the server answers for this user's company)
+      getSalaryCountdown(),
+      // 4. Is this device inside the company's office area? (decided by the server)
+      getLocationStatus(),
+    ]);
 
-      // 3. Salary Countdown (defaulting to 1st of month)
-      const salaryData = await getSalaryCountdown(1);
-      setSalaryDays(String(salaryData.daysRemaining).padStart(2, '0'));
+    if (attendance.status === 'fulfilled') setAttendancePercent(`${Math.round(attendance.value.percentage)}%`);
+    if (leaves.status === 'fulfilled') setLeavesTaken(String(leaves.value.total_leaves_taken).padStart(2, '0'));
+    if (salary.status === 'fulfilled') setSalaryDays(String(salary.value.daysRemaining).padStart(2, '0'));
+    if (location.status === 'fulfilled') setLocationStatus(location.value);
 
-    } catch (error) {
-      console.error('Failed to fetch employee stats:', error);
+    const failed = [attendance, leaves, salary, location].filter((r) => r.status === 'rejected');
+    if (failed.length > 0) {
+      console.error('Failed to fetch some employee stats:', failed.length, 'of 4');
     }
   };
 
@@ -153,7 +156,6 @@ export default function HomeScreen() {
 
       const attendanceData = {
         employee_id: userDetails.id,
-        attendance_date: new Date(),
       };
 
       await punchIn(attendanceData);
@@ -184,7 +186,6 @@ export default function HomeScreen() {
 
       const attendanceData = {
         employee_id: userDetails.id,
-        attendance_date: new Date(),
       };
 
       await punchOut(attendanceData);
@@ -267,17 +268,32 @@ export default function HomeScreen() {
           </LinearGradient>
         </View>
 
-        {/* Location Section */}
-        <View style={styles.locationSection}>
-          <View style={[styles.locationBadge, { backgroundColor: isDarkMode ? '#1E293B' : '#FFFBEB', borderColor: isDarkMode ? '#334155' : '#FEF3C7' }]}>
-            <View style={styles.locationIconWrapper}>
-              <ShieldAlert size={16} color="#F59E0B" />
+        {/* Location Section: only when the company has set an office location. The server decides in/out of range. */}
+        {locationStatus?.configured && (() => {
+          const inRange = locationStatus.withinRange === true;
+          const message =
+            inRange ? `${locationStatus.distanceMeters} m from the office (allowed within ${locationStatus.radiusMeters} m)`
+            : locationStatus.reason === 'no_location' ? 'Turn on location services so we can check where you are'
+            : locationStatus.reason === 'mock_location' ? 'A mock (fake) location was detected'
+            : `${locationStatus.distanceMeters} m from the office (allowed within ${locationStatus.radiusMeters} m)`;
+          const Icon = inRange ? ShieldCheck : ShieldAlert;
+          const tone = inRange ? '#10B981' : '#F59E0B';
+          return (
+            <View style={styles.locationSection}>
+              <View style={[styles.locationBadge, {
+                backgroundColor: isDarkMode ? '#1E293B' : inRange ? '#ECFDF5' : '#FFFBEB',
+                borderColor: isDarkMode ? '#334155' : inRange ? '#D1FAE5' : '#FEF3C7',
+              }]}>
+                <View style={styles.locationIconWrapper}>
+                  <Icon size={16} color={tone} />
+                </View>
+                <Text style={[styles.locationText, { color: colors.textSecondary }]}>
+                  <Text style={styles.locationBold}>{inRange ? 'In Office:' : 'Out of Range:'}</Text> {message}
+                </Text>
+              </View>
             </View>
-            <Text style={[styles.locationText, { color: colors.textSecondary }]}>
-              <Text style={styles.locationBold}>Out of Range:</Text> You are not within office limits
-            </Text>
-          </View>
-        </View>
+          );
+        })()}
 
         {/* Punch Button Section */}
         <View style={styles.punchSection}>

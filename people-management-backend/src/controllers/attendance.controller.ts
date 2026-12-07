@@ -1,148 +1,148 @@
 import { Controller, Post, Body, Get, Query, Param } from '@nestjs/common';
 import { AttendanceService } from '../services/attendance.service';
-import { AttendanceDto } from '../dto/attendance.dto';
+import { ShiftTimingService } from '../services/shift-timing.service';
 import { PunchInDto } from '../dto/punch-in.dto';
 import { PunchOutDto } from '../dto/punch-out.dto';
-import { ApiBody, ApiTags, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { ApiBody, ApiTags, ApiParam, ApiQuery, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { AttendancePercentageQueryDto } from '../dto/attendance-percentage-query.dto';
-import { MonthlyAttendanceQueryDto } from '../dto/monthly-attendance-query.dto';
+import { ADMIN_ROLE, AuthUser } from '../auth/auth-user';
+import { CurrentUser, Roles } from '../auth/decorators';
+import { TenantAccessService } from '../auth/tenant-access.service';
 
 @ApiTags('attendance')
 @ApiBearerAuth('access-token')
 @Controller('attendance')
 export class AttendanceController {
-  constructor(private readonly attendanceService: AttendanceService) { }
+  constructor(
+    private readonly attendanceService: AttendanceService,
+    private readonly shifts: ShiftTimingService,
+    private readonly tenant: TenantAccessService,
+  ) { }
 
   @Post('punch-in')
-  @ApiOperation({ summary: 'Record punch in for current session' })
+  @ApiOperation({ summary: 'Punch in. The employee is always the caller; an employee_id for anyone else is rejected' })
   @ApiBody({ type: PunchInDto })
-  @ApiResponse({ status: 201, description: 'Punch in recorded successfully.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  @ApiResponse({ status: 409, description: 'Conflict: Previous session not completed.' })
-  async punchIn(@Body() dto: PunchInDto) {
-    return this.attendanceService.punchIn(dto);
+  async punchIn(@CurrentUser() user: AuthUser, @Body() dto: PunchInDto) {
+    const employee_id = this.tenant.self(user, dto?.employee_id);
+    if (dto?.shift_id != null) await this.shifts.findOne(Number(dto.shift_id), user.companyId);
+    return this.attendanceService.punchIn({ ...dto, employee_id });
   }
 
   @Post('punch-out')
-  @ApiOperation({ summary: 'Record punch out for current session' })
+  @ApiOperation({ summary: 'Punch out. The employee is always the caller; an employee_id for anyone else is rejected' })
   @ApiBody({ type: PunchOutDto })
-  @ApiResponse({ status: 200, description: 'Punch out recorded successfully.' })
-  @ApiResponse({ status: 400, description: 'Bad Request.' })
-  @ApiResponse({ status: 404, description: 'No active punch-in session found.' })
-  async punchOut(@Body() dto: PunchOutDto) {
-    return this.attendanceService.punchOut(dto);
+  async punchOut(@CurrentUser() user: AuthUser, @Body() dto: PunchOutDto) {
+    const employee_id = this.tenant.self(user, dto?.employee_id);
+    return this.attendanceService.punchOut({ ...dto, employee_id });
   }
 
   @Get('session-status/:employeeId')
-  @ApiOperation({ summary: 'Get today punch-in status' })
+  @ApiOperation({ summary: 'Today\'s session status: yourself, or (admin) an employee of your company' })
   @ApiParam({ name: 'employeeId', type: Number })
-  @ApiQuery({ name: 'date', required: false, description: 'Optional custom date' })
-  @ApiResponse({ status: 200, description: 'Session status retrieved.' })
   async getTodaySessionStatus(
+    @CurrentUser() user: AuthUser,
     @Param('employeeId') employeeId: string,
-    @Query('date') date?: string,
   ) {
-    return this.attendanceService.getTodaySessionStatus(+employeeId, date);
+    const id = await this.tenant.employee(user, employeeId);
+    return this.attendanceService.getTodaySessionStatus(id);
   }
 
+  @Get('location-check')
+  @ApiOperation({ summary: 'Would a punch from these coordinates count as "in the office" for your company? (decided by the server)' })
+  @ApiQuery({ name: 'latitude', required: false, type: Number })
+  @ApiQuery({ name: 'longitude', required: false, type: Number })
+  @ApiQuery({ name: 'mock', required: false, description: 'true when the device reports a mock location' })
+  async locationCheck(
+    @CurrentUser() user: AuthUser,
+    @Query('latitude') latitude?: string,
+    @Query('longitude') longitude?: string,
+    @Query('mock') mock?: string,
+  ) {
+    const num = (v?: string) => (v === undefined || v === '' ? undefined : Number(v));
+    return this.attendanceService.checkLocationFor(user.companyId, num(latitude), num(longitude), mock === 'true');
+  }
+
+  @Roles(ADMIN_ROLE)
   @Get('daily-summary')
-  @ApiOperation({ summary: 'Get daily attendance summary for a company (present, absent, on-leave, late, avg hours)' })
+  @ApiOperation({ summary: 'Company attendance summary for a date (admin only)' })
   @ApiQuery({ name: 'date', required: true, description: 'Date in YYYY-MM-DD format' })
-  @ApiQuery({ name: 'company_id', required: true, description: 'Company ID' })
-  @ApiResponse({ status: 200, description: 'Daily summary returned.' })
+  @ApiQuery({ name: 'company_id', required: false, description: 'Optional; must equal your own company' })
   async getDailySummary(
+    @CurrentUser() user: AuthUser,
     @Query('date') date: string,
-    @Query('company_id') companyId: string,
+    @Query('company_id') companyId?: string,
   ) {
-    return this.attendanceService.getDailySummary(date, +companyId);
+    return this.attendanceService.getDailySummary(date, this.tenant.company(user, companyId));
   }
 
+  @Roles(ADMIN_ROLE)
   @Get('by-date')
-  @ApiOperation({ summary: 'Get all employee attendance records for a specific date and company' })
+  @ApiOperation({ summary: 'Every employee\'s attendance for a date (admin only)' })
   @ApiQuery({ name: 'date', required: true, description: 'Date in YYYY-MM-DD format' })
-  @ApiQuery({ name: 'company_id', required: true, description: 'Company ID' })
-  @ApiResponse({ status: 200, description: 'Employee attendance list returned.' })
+  @ApiQuery({ name: 'company_id', required: false, description: 'Optional; must equal your own company' })
   async getAttendanceByDate(
+    @CurrentUser() user: AuthUser,
     @Query('date') date: string,
-    @Query('company_id') companyId: string,
+    @Query('company_id') companyId?: string,
   ) {
-    return this.attendanceService.getAttendanceByDate(date, +companyId);
+    return this.attendanceService.getAttendanceByDate(date, this.tenant.company(user, companyId));
   }
 
   @Get('percentage')
-  @ApiOperation({ summary: 'Get employee attendance percentage for a month excluding holidays and weekends' })
+  @ApiOperation({ summary: 'Monthly attendance percentage: yourself, or (admin) an employee of your company' })
   @ApiQuery({ name: 'employeeId', required: true, description: 'Employee ID' })
   @ApiQuery({ name: 'month', required: true, description: 'Month (1-12)' })
   @ApiQuery({ name: 'year', required: false, description: 'Year (defaults to current year)' })
-  @ApiQuery({ name: 'companyId', required: false, description: 'Company ID to filter holidays' })
-  @ApiResponse({ status: 200, description: 'Returns attendance percentage excluding holidays and weekends' })
-  async getEmployeePercentage(@Query() q: AttendancePercentageQueryDto) {
+  @ApiQuery({ name: 'companyId', required: false, description: 'Optional; must equal your own company' })
+  async getEmployeePercentage(@CurrentUser() user: AuthUser, @Query() q: AttendancePercentageQueryDto) {
+    const employeeId = await this.tenant.employee(user, q.employeeId);
+    const companyId = this.tenant.company(user, q.companyId);
     const year = q.year ?? new Date().getFullYear();
-    return this.attendanceService.getEmployeeMonthlyPercentage(q.employeeId, q.month, year, q.companyId);
+    return this.attendanceService.getEmployeeMonthlyPercentage(employeeId, q.month, year, companyId);
   }
 
   @Get('employee-stats')
-  @ApiOperation({ summary: 'Get detailed attendance stats for an employee for a month' })
+  @ApiOperation({ summary: 'Monthly attendance statistics: yourself, or (admin) an employee of your company' })
   @ApiQuery({ name: 'employeeId', required: true })
   @ApiQuery({ name: 'month', required: true })
   @ApiQuery({ name: 'year', required: true })
-  @ApiResponse({ status: 200, description: 'Stats returned.' })
   async getEmployeeStats(
+    @CurrentUser() user: AuthUser,
     @Query('employeeId') employeeId: string,
     @Query('month') month: string,
     @Query('year') year: string,
   ) {
-    return this.attendanceService.getEmployeeStats(+employeeId, +month, +year);
+    const id = await this.tenant.employee(user, employeeId);
+    return this.attendanceService.getEmployeeStats(id, +month, +year);
   }
 
   @Get('employee-history')
-  @ApiOperation({ summary: 'Get daily attendance history for an employee for a month' })
+  @ApiOperation({ summary: 'Attendance history: yourself, or (admin) an employee of your company' })
   @ApiQuery({ name: 'employeeId', required: true })
   @ApiQuery({ name: 'month', required: true })
   @ApiQuery({ name: 'year', required: true })
-  @ApiResponse({ status: 200, description: 'Attendance history returned.' })
   async getEmployeeHistory(
+    @CurrentUser() user: AuthUser,
     @Query('employeeId') employeeId: string,
     @Query('month') month: string,
     @Query('year') year: string,
   ) {
-    return this.attendanceService.getEmployeeAttendanceHistory(+employeeId, +month, +year);
+    const id = await this.tenant.employee(user, employeeId);
+    return this.attendanceService.getEmployeeAttendanceHistory(id, +month, +year);
   }
 
+  @Roles(ADMIN_ROLE)
   @Get('company-stats')
-  @ApiOperation({ summary: 'Get monthly attendance stats for a company' })
-  @ApiQuery({ name: 'companyId', required: true })
+  @ApiOperation({ summary: 'Company-wide monthly attendance statistics (admin only)' })
+  @ApiQuery({ name: 'companyId', required: false, description: 'Optional; must equal your own company' })
   @ApiQuery({ name: 'month', required: true })
   @ApiQuery({ name: 'year', required: true })
-  @ApiResponse({ status: 200, description: 'Stats returned.' })
   async getCompanyStats(
-    @Query('companyId') companyId: string,
+    @CurrentUser() user: AuthUser,
     @Query('month') month: string,
     @Query('year') year: string,
+    @Query('companyId') companyId?: string,
   ) {
-    return this.attendanceService.getCompanyMonthlyStats(+companyId, +month, +year);
+    return this.attendanceService.getCompanyMonthlyStats(this.tenant.company(user, companyId), +month, +year);
   }
-
-  // @Get(':id')
-  // @ApiParam({ name: 'id', type: Number, description: 'Attendance ID' })
-  // @ApiResponse({ status: 200, description: 'Get attendance by ID.' })
-  // @ApiResponse({ status: 404, description: 'Attendance not found.' })
-  // @ApiResponse({ status: 400, description: 'Bad Request.' })
-  // @ApiResponse({ status: 500, description: 'Internal Server Error.' })
-  // async findOne(@Param('id') id: string) {
-  //   return this.attendanceService.findOne(+id);
-  // }
-
-  // @Get('monthly')
-  // @ApiQuery({ name: 'month', required: true, type: Number })
-  // @ApiQuery({ name: 'year', required: true, type: Number })
-  // @ApiQuery({ name: 'employee_id', required: true, type: Number })
-  // @ApiResponse({ status: 200, description: 'Monthly attendance for employee' })
-  // async monthly(@Query() query: MonthlyAttendanceQueryDto) {
-  //   console.log("company_id:", query.company_id);
-  //   console.log("employee_id:", query.employee_id);
-  //   console.log("month:", query.month);
-  //   console.log("year:", query.year);
-  //   return this.attendanceService.getMonthlyAttendance(query.employee_id, query.month, query.year, query.company_id);
-  // }
 }

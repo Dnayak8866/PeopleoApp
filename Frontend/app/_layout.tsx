@@ -10,6 +10,8 @@ import { MasterDataProvider } from '@/context/MasterDataContext';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { Colors } from '@/constants/Colors';
 import Toast from 'react-native-toast-message';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { toastConfig } from '@/components/AppToast';
 
 import { ThemeProvider, useTheme } from '@/context/ThemeContext';
 
@@ -45,6 +47,7 @@ export default function RootLayout() {
 function AppNavigator({ showSplash, onSplashComplete }: { showSplash: boolean; onSplashComplete: () => void }) {
   const { userId, loading } = useAuth();
   const { isDarkMode, colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const segments = useSegments();
   const router = useRouter();
 
@@ -83,7 +86,7 @@ function AppNavigator({ showSplash, onSplashComplete }: { showSplash: boolean; o
       )}
 
       {/* Global Toast Component */}
-      <Toast />
+      <Toast config={toastConfig} topOffset={insets.top + 8} />
     </View>
   );
 }
@@ -97,4 +100,4 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#fff',
   },
-});
+});

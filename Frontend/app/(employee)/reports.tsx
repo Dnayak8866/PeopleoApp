@@ -5,10 +5,10 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  ActivityIndicator,
   Dimensions,
   Platform,
   Animated,
+  RefreshControl,
 } from 'react-native';
 import { CalendarDays, ChevronLeft, ChevronRight, BriefcaseBusiness, Clock, PieChart as PieIcon, BarChart as BarIcon, Calendar } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
@@ -24,6 +24,9 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 
 import { useTheme } from '@/context/ThemeContext';
+import { SkeletonCard, SkeletonChart, SkeletonGroup, SkeletonStatGrid } from '@/components/Skeleton';
+import { ErrorState } from '@/components/ErrorState';
+import { showErrorToast } from '@/services/toast';
 
 const { width } = Dimensions.get('window');
 
@@ -32,6 +35,8 @@ export default function EmployeeReportsScreen() {
   const { isDarkMode, colors } = useTheme();
   const { userDetails, userId, companyId } = useAuth();
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [stats, setStats] = useState<any>(null);
   const [balances, setBalances] = useState<any[]>([]);
 
@@ -41,9 +46,12 @@ export default function EmployeeReportsScreen() {
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(15)).current;
 
-  const fetchData = useCallback(async () => {
+  // `isRefresh` (pull-to-refresh) keeps the current report on screen instead of replacing it with the skeleton.
+  const fetchData = useCallback(async (isRefresh = false) => {
     if (!userId || !companyId) return;
-    setLoading(true);
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setLoadError(false);
     try {
       const month = currentDate.getMonth() + 1;
       const year = currentDate.getFullYear();
@@ -56,9 +64,12 @@ export default function EmployeeReportsScreen() {
       setStats(statsData);
       setBalances(balanceData);
     } catch (error) {
-      console.error('Failed to fetch report data:', error);
+      console.error('Failed to fetch report data:', error instanceof Error ? error.message : 'unknown error');
+      setLoadError(true);
+      if (isRefresh) showErrorToast('Error', 'Could not refresh your report');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [userId, companyId, currentDate]);
 
@@ -178,6 +189,14 @@ export default function EmployeeReportsScreen() {
         style={styles.container}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => fetchData(true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {/* Welcome Analytics Card & Illustration */}
         <View style={[styles.welcomeCard, { borderColor: isDarkMode ? 'rgba(129, 140, 248, 0.2)' : 'rgba(99, 102, 241, 0.08)' }]}>
@@ -225,10 +244,17 @@ export default function EmployeeReportsScreen() {
         </View>
 
         {loading ? (
-          <View style={styles.loaderWrapper}>
-            <ActivityIndicator size="large" color="#6366f1" />
-            <Text style={styles.loaderText}>Loading analytics...</Text>
-          </View>
+          <SkeletonGroup label="Loading your report">
+            <SkeletonStatGrid tiles={4} columns={2} />
+            <View style={{ marginTop: 16 }}>
+              <SkeletonChart height={160} />
+            </View>
+            <View style={{ marginTop: 16 }}>
+              <SkeletonCard lines={3} />
+            </View>
+          </SkeletonGroup>
+        ) : loadError && !stats ? (
+          <ErrorState onRetry={() => fetchData()} title="Could not load your report" />
         ) : (
           <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
             {/* Summary Row */}
@@ -336,12 +362,14 @@ export default function EmployeeReportsScreen() {
               </View>
               <View style={styles.balanceList}>
                 {balances.map((item, index) => {
-                  const percentage = Math.min(((item.total_allowed - item.remaining) / item.total_allowed) * 100, 100);
+                  // A type with no allowance (e.g. unpaid leave) has no cap: show usage only, never a divide-by-zero bar.
+                  const unlimited = item.unlimited === true || item.total_allowed <= 0;
+                  const percentage = unlimited ? 0 : Math.min((item.used / item.total_allowed) * 100, 100);
                   return (
                     <View key={index} style={styles.balanceItem}>
                       <View style={styles.balanceInfo}>
                         <Text style={[styles.balanceName, { color: colors.textPrimary }]}>{item.type_name}</Text>
-                        <Text style={[styles.balanceUsed, { color: colors.textSecondary }]}>Used: {item.used} / {item.total_allowed}</Text>
+                        <Text style={[styles.balanceUsed, { color: colors.textSecondary }]}>Used: {item.used}{unlimited ? '' : ` / ${item.total_allowed}`}</Text>
                       </View>
                       <View style={[styles.balanceTrack, { backgroundColor: isDarkMode ? '#1E293B' : '#F8FAFC', borderColor: colors.border }]}>
                         <View
@@ -350,7 +378,7 @@ export default function EmployeeReportsScreen() {
                             { width: `${percentage}%` }
                           ]}
                         />
-                        <Text style={[styles.balanceRemaining, { color: colors.primary }]}>{item.remaining} Days Left</Text>
+                        <Text style={[styles.balanceRemaining, { color: colors.primary }]}>{unlimited ? 'No limit' : `${item.remaining} Days Left`}</Text>
                       </View>
                     </View>
                   );
